@@ -94,6 +94,13 @@ func storeMemoryFields(ctx context.Context, rdb *redis.Client, tenant string, sv
 		args = append(args, k, v)
 	}
 	const script = `
+local function completeWrite(indexRevision)
+  redis.call('SADD', KEYS[3], ARGV[1])
+  redis.call('ZADD', KEYS[6], ARGV[5], ARGV[6])
+  -- A Lua runtime error does not roll back prior calls. Stamp completion
+  -- last so the hash alone cannot serve as proof of a successful write.
+  redis.call('HSET', KEYS[1], 'completed_index_revision', indexRevision)
+end
 if redis.call('EXISTS', KEYS[5]) == 1 then return {-2, 0} end
 local old = redis.call('HGETALL', KEYS[1])
 if #old == 0 then old = redis.call('HGETALL', KEYS[2]) end
@@ -101,15 +108,22 @@ local previous = {}
 for i = 1, #old, 2 do previous[old[i]] = old[i+1] end
 local revision = tonumber(previous.revision or '1')
 if #old == 0 then revision = 0 end
-if tonumber(ARGV[2]) >= 0 and tonumber(ARGV[2]) ~= revision then return {-1, revision} end
 local incoming = {}
 for i = 7, #ARGV, 2 do incoming[ARGV[i]] = ARGV[i+1] end
+local active = redis.call('EXISTS', KEYS[1]) == 1
+-- A retry of this exact operation can finish a partially applied write
+-- without changing its revision or saving a second history entry.
+if active and previous.index_revision == incoming.index_revision then
+  completeWrite(incoming.index_revision)
+  return {revision, 1}
+end
+if tonumber(ARGV[2]) >= 0 and tonumber(ARGV[2]) ~= revision then return {-1, revision} end
 if previous.record_kind == 'checkpoint' and (incoming.record_kind ~= 'checkpoint' or previous.text ~= incoming.text or previous.agent_id ~= incoming.agent_id) then return {-3, revision} end
 local same = #old > 0
 for _, k in ipairs({'text','agent_id','tags','metadata','namespace','embedding_model','embedding'}) do
   if (previous[k] or '') ~= (incoming[k] or '') then same = false end
 end
-if same and redis.call('EXISTS', KEYS[1]) == 1 then
+if same and active and redis.call('SISMEMBER', KEYS[3], ARGV[1]) == 1 then
   redis.call('ZADD', KEYS[6], ARGV[5], ARGV[6])
   return {revision, 0}
 end
@@ -136,8 +150,7 @@ local data = {}
 for k, v in pairs(incoming) do table.insert(data, k); table.insert(data, v) end
 redis.call('DEL', KEYS[1], KEYS[2])
 redis.call('HSET', KEYS[1], unpack(data))
-redis.call('SADD', KEYS[3], ARGV[1])
-redis.call('ZADD', KEYS[6], ARGV[5], ARGV[6])
+completeWrite(incoming.index_revision)
 return {revision + 1, 1}`
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("%w: %w", errMemoryWriteNotStarted, err)
@@ -166,6 +179,29 @@ return {revision + 1, 1}`
 	}
 	return nil
 }
+
+// Check identity, completion and lifecycle in one Redis snapshot. The
+// completion marker certifies that work was enqueued, even if a worker has
+// already consumed the outbox entry. A dual-tier record may be mid-rehydrate.
+var completedMemoryWrite = redis.NewScript(`
+if redis.call('EXISTS', KEYS[4]) == 1 then return 'unconfirmed' end
+local live = redis.call('EXISTS', KEYS[1]) == 1
+local archived = redis.call('EXISTS', KEYS[2]) == 1
+local member = redis.call('SISMEMBER', KEYS[3], ARGV[1]) == 1
+local key, status
+if live and member and not archived then
+  key, status = KEYS[1], 'active'
+elseif archived and not live and not member then
+  key, status = KEYS[2], 'archived'
+else
+  return 'unconfirmed'
+end
+if redis.call('HGET', key, 'index_revision') == ARGV[2] and
+   redis.call('HGET', key, 'completed_index_revision') == ARGV[2] then
+  return status
+end
+return 'unconfirmed'
+`)
 
 type memoryRecord struct {
 	ID           string          `json:"id"`

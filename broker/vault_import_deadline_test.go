@@ -252,3 +252,102 @@ func TestVaultWriteBoundaryRecognizesCancellationBeforeDispatch(t *testing.T) {
 		t.Fatalf("pre-dispatch outcome: %v", err)
 	}
 }
+
+func TestVaultImportReconcilesOnlyCompletedExactWrites(t *testing.T) {
+	t.Setenv("ADMIN_USER", "admin")
+	t.Setenv("ADMIN_PASS", "fixture-password")
+	for _, tc := range []struct {
+		name      string
+		confirmed bool
+	}{
+		{"complete", true},
+		{"missing membership", false},
+		{"missing completion stamp", false},
+		{"archived", true},
+		{"rehydrated", true},
+		{"rehydration in progress", false},
+		{"superseded", false},
+		{"forgotten", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newRecallFixture(t).s
+			req := httptest.NewRequest(http.MethodPost, "/admin/vault/import?tenant_id=t1", bytes.NewReader(restoreFixtureArchive(t, 1)))
+			req.SetBasicAuth("admin", "fixture-password")
+			resp := httptest.NewRecorder()
+			s.importVault(resp, req, func(ctx context.Context, tenant string, sv storedVector) (error, error) {
+				if err := storeVec(ctx, s.rdb, tenant, sv); err != nil {
+					t.Fatal(err)
+				}
+				key := vecKey(tenant, sv.ID)
+				op, err := s.rdb.HGet(ctx, key, "index_revision").Result()
+				if err != nil || op == "" {
+					t.Fatalf("fixture operation: %q %v", op, err)
+				}
+				// Model ordinary lifecycle transitions or an incomplete fixture
+				// state directly. The acknowledgement outcome is always mocked.
+				switch tc.name {
+				case "complete":
+					member := semanticMember(tenant, sv.ID)
+					if err := s.rdb.ZScore(ctx, semanticPendingKey, member).Err(); err != nil {
+						t.Fatal("committed store did not enqueue indexing:", err)
+					}
+					if err := reindexActiveDoc(ctx, s.rdb, tenant, sv.ID); err != nil {
+						t.Fatal(err)
+					}
+					if pending := s.rdb.ZCard(ctx, semanticPendingKey).Val(); pending != 0 {
+						t.Fatalf("indexing work still pending: %d", pending)
+					}
+				case "missing membership":
+					err = s.rdb.SRem(ctx, vecSetKey(tenant), sv.ID).Err()
+				case "missing completion stamp":
+					err = s.rdb.HDel(ctx, key, "completed_index_revision").Err()
+				case "archived", "rehydrated", "rehydration in progress":
+					err = vaultDoc(ctx, s.rdb, tenant, sv.ID)
+					if err == nil && tc.name == "rehydrated" {
+						err = rehydrateVaultDoc(ctx, s.rdb, tenant, sv.ID)
+					}
+					if err == nil && tc.name == "rehydration in progress" {
+						var archived map[string]string
+						archived, err = s.rdb.HGetAll(ctx, memoryVaultKey(tenant, sv.ID)).Result()
+						if err == nil {
+							err = restoreActiveFromVault(ctx, s.rdb, tenant, sv.ID, archived)
+						}
+					}
+				case "superseded":
+					sv.Text = "A newer fixture revision"
+					err = storeVec(ctx, s.rdb, tenant, sv)
+				case "forgotten":
+					_, _, err = forgetMemory(ctx, s.rdb, tenant, sv.ID, 1)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				return s.reconcileVaultWrite(ctx, tenant, sv.ID, &memoryWriteUnconfirmed{cause: io.EOF, indexRevision: op})
+			})
+
+			imported, unconfirmed := 0, 1
+			if tc.confirmed {
+				imported, unconfirmed = 1, 0
+			}
+			var receipt struct{ Imported, Failed, Skipped, Unconfirmed int }
+			if err := json.Unmarshal(resp.Body.Bytes(), &receipt); err != nil {
+				t.Fatal(err)
+			}
+			if resp.Code != http.StatusOK || receipt.Imported != imported || receipt.Unconfirmed != unconfirmed || receipt.Failed != 0 || receipt.Skipped != 0 {
+				t.Fatalf("status=%d receipt=%+v", resp.Code, receipt)
+			}
+			var success, accounted int
+			var details string
+			if err := s.db.QueryRow(`SELECT success, details FROM audit_log WHERE action='vault.import'`).Scan(&success, &details); err != nil {
+				t.Fatal(err)
+			}
+			wantDetails := fmt.Sprintf("imported=%d skipped=0 failed=0 unconfirmed=%d", imported, unconfirmed)
+			if success != imported || !strings.Contains(details, wantDetails) {
+				t.Fatalf("audit success=%d details=%q", success, details)
+			}
+			if err := s.db.QueryRow(`SELECT COALESCE(SUM(vectors_stored), 0) FROM usage_events WHERE tenant_id='t1' AND event_type='store'`).Scan(&accounted); err != nil || accounted != imported {
+				t.Fatalf("usage count=%d err=%v", accounted, err)
+			}
+		})
+	}
+}

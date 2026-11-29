@@ -1058,8 +1058,8 @@ func (s *Server) handleVaultImport(w http.ResponseWriter, r *http.Request) {
 	s.importVault(w, r, s.restoreVaultRecord)
 }
 
-// Resolve a lost reply only when the exact submitted revision is still
-// visible. A missing or different record cannot disprove an earlier commit.
+// Resolve a lost reply only when the exact submitted revision has a
+// completion marker and is still visible in a consistent tier.
 func (s *Server) restoreVaultRecord(ctx context.Context, tenantID string, sv storedVector) (error, error) {
 	storeErr, indexErr := s.storeWithIndexes(ctx, tenantID, sv)
 	if storeErr == nil {
@@ -1080,14 +1080,18 @@ func (s *Server) reconcileVaultWrite(ctx context.Context, tenantID, id string, s
 		return storeErr, nil
 	}
 	defer unlock()
-	fields, status, err := readMemoryFields(checkCtx, s.rdb, tenantID, id)
-	if err != nil || fields["index_revision"] != uncertain.indexRevision {
-		return storeErr, nil
+	status, err := completedMemoryWrite.Run(checkCtx, s.rdb, []string{
+		vecKey(tenantID, id), memoryVaultKey(tenantID, id), vecSetKey(tenantID), memoryTombstoneKey(tenantID, id),
+	}, id, uncertain.indexRevision).Text()
+	if err == nil {
+		switch status {
+		case "active":
+			return nil, reindexActiveDoc(checkCtx, s.rdb, tenantID, id)
+		case "archived":
+			return nil, nil
+		}
 	}
-	if status == "active" {
-		return nil, reindexActiveDoc(checkCtx, s.rdb, tenantID, id)
-	}
-	return nil, nil
+	return storeErr, nil
 }
 
 func (s *Server) importVault(w http.ResponseWriter, r *http.Request, store func(context.Context, string, storedVector) (error, error)) {

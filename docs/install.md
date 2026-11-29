@@ -317,8 +317,9 @@ scratch file immediately. On Windows, scratch files are removed when the request
 
 An interrupted restore reports confirmed imported, skipped and failed counts, plus the
 interruption reason. If a Redis write lost its acknowledgement, the receipt also reports
-an `unconfirmed` count whenever the exact submitted revision cannot be confirmed. The
-audit log records the outcome even after client disconnect.
+an `unconfirmed` count when the broker cannot verify completion of the exact write,
+including its active membership and durable indexing work. The audit log records the
+outcome even after client disconnect.
 
 If you must roll back, restore the pre-upgrade Redis/SQLite backup rather than running an
 older binary against a migrated database. The new tables are additive, but older binaries
