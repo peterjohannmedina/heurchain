@@ -119,7 +119,8 @@ end
 if tonumber(ARGV[2]) >= 0 and tonumber(ARGV[2]) ~= revision then return {-1, revision} end
 if previous.record_kind == 'checkpoint' and (incoming.record_kind ~= 'checkpoint' or previous.text ~= incoming.text or previous.agent_id ~= incoming.agent_id) then return {-3, revision} end
 local same = #old > 0
-for _, k in ipairs({'text','agent_id','tags','metadata','namespace','embedding_model','embedding'}) do
+-- A missing legacy record_kind and the empty ordinary kind are equivalent.
+for _, k in ipairs({'text','agent_id','tags','metadata','namespace','embedding_model','embedding','record_kind'}) do
   if (previous[k] or '') ~= (incoming[k] or '') then same = false end
 end
 if same and active then

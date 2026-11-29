@@ -475,3 +475,78 @@ func (h *beforeNthScan) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 		return next(ctx, cmd)
 	}
 }
+
+func TestVaultImportMissingMembershipPreservesCheckpointKind(t *testing.T) {
+	s := newRecallFixture(t).s
+	ctx := context.Background()
+	const tenant, id = "t1", "checkpoint-fixture"
+	key := vecKey(tenant, id)
+	versions := memoryVersionsKey(tenant, id)
+	doc := vaultMarkdownDoc{
+		ID: id, Tenant: tenant, AgentID: "agent-1",
+		CreatedAt: "2026-01-02T03:04:05Z", MetaJSON: []byte("{}"),
+		Text: "Synthetic checkpoint fixture",
+	}
+	restore := func(kind string, imported, skipped, failed int) {
+		t.Helper()
+		doc.RecordKind = kind
+		receipt := importArchive(t, s, tenant, map[string]string{"fixture.md": doc.render()})
+		if receipt["imported"] != imported || receipt["skipped"] != skipped ||
+			receipt["failed"] != failed || receipt["unconfirmed"] != 0 {
+			t.Fatalf("restore kind %q: receipt=%v, want imported=%d skipped=%d failed=%d",
+				kind, receipt, imported, skipped, failed)
+		}
+	}
+	removeMembership := func() {
+		t.Helper()
+		if n, err := s.rdb.SRem(ctx, vecSetKey(tenant), id).Result(); err != nil || n != 1 {
+			t.Fatalf("remove fixture membership: removed=%d error=%v", n, err)
+		}
+	}
+	checkRecord := func(kind, revision string, member bool) {
+		t.Helper()
+		fields := s.rdb.HGetAll(ctx, key).Val()
+		if fields["record_kind"] != kind || fields["revision"] != revision ||
+			s.rdb.SIsMember(ctx, vecSetKey(tenant), id).Val() != member {
+			t.Fatalf("record kind=%q revision=%q, want kind=%q revision=%q membership=%t",
+				fields["record_kind"], fields["revision"], kind, revision, member)
+		}
+	}
+
+	restore("", 1, 0, 0)
+	if err := s.rdb.HDel(ctx, key, "record_kind").Err(); err != nil {
+		t.Fatal(err)
+	}
+	removeMembership()
+	restore("", 0, 1, 0)
+	checkRecord("", "1", true)
+	if n := s.rdb.LLen(ctx, versions).Val(); n != 0 {
+		t.Fatalf("legacy ordinary repair added %d history entries", n)
+	}
+
+	removeMembership()
+	restore("checkpoint", 1, 0, 0)
+	checkRecord("checkpoint", "2", true)
+	history := s.rdb.LRange(ctx, versions, 0, -1).Val()
+	if len(history) != 1 {
+		t.Fatalf("kind change retained %d prior revisions, want 1", len(history))
+	}
+	var prior map[string]string
+	if err := json.Unmarshal([]byte(history[0]), &prior); err != nil ||
+		prior["record_kind"] != "" || prior["revision"] != "1" || prior["text"] != doc.Text {
+		t.Fatalf("prior ordinary revision: %v error=%v", prior, err)
+	}
+
+	removeMembership()
+	restore("", 0, 0, 1)
+	checkRecord("checkpoint", "2", false)
+	restore("checkpoint", 0, 1, 0)
+	checkRecord("checkpoint", "2", true)
+	if got := s.rdb.LRange(ctx, versions, 0, -1).Val(); len(got) != 1 || got[0] != history[0] {
+		t.Fatal("checkpoint repair or rejected downgrade changed history")
+	}
+	var charged int
+	if err := s.db.QueryRow(`SELECT COALESCE(SUM(vectors_stored),0) FROM usage_events WHERE tenant_id=? AND event_type='store'`, tenant).Scan(&charged); err != nil || charged != 2 {
+		t.Fatalf("charged %d vectors, want 2: %v", charged, err)
+	}
+}

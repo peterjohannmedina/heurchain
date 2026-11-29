@@ -315,9 +315,12 @@ existing writable directory with capacity for those operations. By default nativ
 use the operating system's temporary directory. Linux and macOS unlink the open
 scratch file immediately. On Windows, scratch files are removed when the request ends.
 
-An identical replay of active content restores missing membership and queues indexing
-while preserving the content revision and history. It creates no new store charge or
-store audit entry. Vault restore counts a confirmed replay as skipped. If completion of
+An identical replay of active content with the same record kind restores missing
+membership and queues indexing while preserving the content revision and history.
+Older records with no kind are ordinary records. A checkpoint restored over an
+otherwise identical ordinary record with missing membership creates a new revision.
+An existing checkpoint remains immutable. Same-kind repairs create no new store
+charge or store audit entry, and vault restore counts them as skipped. If completion of
 the original content write was unknown, a successful repair confirms only its own
 indexing work. The original write remains unconfirmed, with no retroactive usage or
 store audit entry.
