@@ -10,12 +10,14 @@ on:
       - "broker/**"
       - "deploy/**"
       - ".github/workflows/selfhost-smoke.yml"
+      - ".github/scripts/vault-roundtrip.sh"
   push:
     branches: [master]
     paths:
       - "broker/**"
       - "deploy/**"
       - ".github/workflows/selfhost-smoke.yml"
+      - ".github/scripts/vault-roundtrip.sh"
   workflow_dispatch:
 
 permissions:
@@ -116,6 +118,13 @@ jobs:
             -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"heurchain_search","arguments":{"text":"staging database port"}}}' | sed -n 's/^data: //p;/^{/p' | head -1)
           echo "$CALL" | head -c 800; echo
           echo "$CALL" | grep -q 5433
+
+      - name: Vault export and restore
+        run: |
+          set -a
+          . deploy/.env
+          set +a
+          bash .github/scripts/vault-roundtrip.sh $COMPOSE
 
       - name: Memory survives a full stack restart
         run: |

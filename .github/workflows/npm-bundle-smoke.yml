@@ -13,6 +13,7 @@ on:
       - "tools/setup/**"
       - "skills/**"
       - ".github/workflows/npm-bundle-smoke.yml"
+      - ".github/scripts/vault-roundtrip.sh"
   push:
     branches: [master]
     paths:
@@ -22,6 +23,7 @@ on:
       - "tools/setup/**"
       - "skills/**"
       - ".github/workflows/npm-bundle-smoke.yml"
+      - ".github/scripts/vault-roundtrip.sh"
   workflow_dispatch:
     inputs:
       require_prebuilt_image:
@@ -128,6 +130,12 @@ jobs:
           grep -q 'dense_status\\":\\"ok' /tmp/search.txt || { echo "::error::dense search did not run"; cat /tmp/search.txt; exit 1; }
           # Agent setup preflight (dry run): verifies broker, key and tools without changing anything.
           HEURCHAIN_API_KEY="$KEY" heurchain connect --client claude --tenant "$TENANT" | grep -q '"preview":true'
+
+          export TENANT KEY
+          set -a
+          . srv/deploy/.env
+          set +a
+          bash "$GITHUB_WORKSPACE/.github/scripts/vault-roundtrip.sh" docker compose -f srv/deploy/compose.yaml
 
       - name: heurchain down
         if: always()
