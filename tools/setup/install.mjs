@@ -11,6 +11,7 @@ import {fileURLToPath} from 'node:url';
 import {createHash} from 'node:crypto';
 import os from 'node:os';
 import {rollback,transact} from './configure.mjs';
+import {STAGED} from './credentials.mjs';
 
 const here=dirname(fileURLToPath(import.meta.url));
 export const HOOK_FILE='heurchain-recall-hook.mjs',BRIDGE_FILE='heurchain-mcp-bridge.mjs',STATE_FILE='client.json';
@@ -25,7 +26,7 @@ export function locations(client,{home=os.homedir(),env=process.env}={}){
   const common={dir,hookScript:join(dir,HOOK_FILE),bridgeScript:join(dir,BRIDGE_FILE),stateFile:join(dir,STATE_FILE)};
   if(client==='claude'){
     const config=env.CLAUDE_CONFIG_DIR||join(home,'.claude');
-    return {...common,skillFile:join(config,'skills','heurchain-memory','SKILL.md'),hooksFile:join(config,'settings.json')};
+    return {...common,legacyStateFile:common.stateFile,stateFile:join(dir,'active.json'),skillFile:join(config,'skills','heurchain-memory','SKILL.md'),hooksFile:join(config,'settings.json')};
   }
   // Codex documents $HOME/.agents/skills as the personal skill folder.
   if(client==='codex')return {...common,skillFile:join(home,'.agents','skills','heurchain-memory','SKILL.md'),hooksFile:join(env.CODEX_HOME||join(home,'.codex'),'hooks.json')};
@@ -45,6 +46,13 @@ export function locations(client,{home=os.homedir(),env=process.env}={}){
     return {...common,skillFile:join(home,'.gemini','skills','heurchain-memory','SKILL.md'),hooksFile:null,mcpFile:join(home,'.gemini','config','mcp_config.json'),rulesFile:join(home,'.gemini','GEMINI.md')};
   }
   throw Error('Unsupported client: '+client);
+}
+
+// Claude's native entry holds its own URL. An immutable helper state keeps
+// cached and legacy registrations paired with their own credentials.
+export function connectionStateFile(where,reference) {
+  if(!STAGED.test(reference))throw Error('Invalid connection reference.');
+  return join(where.dir,'connections',reference,STATE_FILE);
 }
 
 async function firstReadable(names){
@@ -133,8 +141,8 @@ export function otherHeurChainHooks(text,script){
   try{const data=text.trim()?JSON.parse(text):{};return Object.values(data.hooks||{}).flat().filter(g=>otherHeurChain(g,script)).length;}catch{return 0;}
 }
 
-export function clientState({client,endpoint,tenantId,variable,enabled=true,recallPreference}){
-  return {schema_version:1,client,endpoint,tenant_id:tenantId,variable,enabled,recall_preference:recallPreference,timeout_ms:2500,limit:3,min_dense_score:0.55,max_chars:2000};
+export function clientState({client,endpoint,tenantId,variable,credentialHome,enabled=true,recallPreference}){
+  return {schema_version:1,client,endpoint,tenant_id:tenantId,variable,credential_home:credentialHome,enabled,recall_preference:recallPreference,timeout_ms:2500,limit:3,min_dense_score:0.55,max_chars:2000};
 }
 
 // The skill path is shared with a hosted HeurChain setup. Replace a
@@ -179,7 +187,14 @@ export async function installPieces({client,state,skill=true,recallHook,memoryRu
   const steps=[];
   const step=(piece,file,transform,validate)=>steps.push({piece,file,transform,validate});
   step('mcp-bridge-runtime',where.bridgeScript,()=>bridge);
-  step('client-state',where.stateFile,()=>stateText);
+  if(client==='claude'&&STAGED.test(state.variable)){
+    const {endpoint,tenant_id,variable,credential_home}=state;
+    const snapshot=JSON.stringify({endpoint,tenant_id,variable,credential_home},null,2)+'\n';
+    step('mcp-connection-state',connectionStateFile(where,variable),before=>{
+      if(before&&before!==snapshot)throw Error('Connection state already belongs to another pair.');
+      return snapshot;
+    });
+  }
   if(skill)step('skill',where.skillFile,skillTransform(skillText));
 
   let recall=null;
@@ -200,20 +215,28 @@ export async function installPieces({client,state,skill=true,recallHook,memoryRu
   }
   if(memoryRules)step('memory-rules',where.rulesFile,text=>mergeRulesBlock(text,memoryRulesBlock()));
 
+  let mcp;
   try{
     for(const {piece,file,transform,validate} of steps){
       const r=await transact(file,transform,{apply,createParents:true,validate});
       results.push({piece,file,...r});
     }
-    const mcp=await register?.();
+    mcp=await register?.();
+    const active=await transact(where.stateFile,()=>stateText,{apply,createParents:true});
+    results.push({piece:'client-state',file:where.stateFile,...active});
     if(where.hooksFile&&!recallHook&&apply&&existsSync(where.hookScript)){
-      await unlink(where.hookScript);
-      results.push({piece:'recall-hook-runtime',file:where.hookScript,changed:true,applied:true,removed:true});
+      try{
+        await unlink(where.hookScript);
+        results.push({piece:'recall-hook-runtime',file:where.hookScript,changed:true,applied:true,removed:true});
+      }catch(error){
+        results.push({piece:'recall-hook-runtime',file:where.hookScript,kept:'Unregistered runtime could not be removed.'});
+      }
     }
     let others=0;try{if(where.hooksFile)others=otherHeurChainHooks(await readFile(where.hooksFile,'utf8'),where.hookScript);}catch{}
     return {results,recall_hook:recall,other_heurchain_hooks:others,mcp};
   }catch(error){
     const conflicts=[];
+    if(mcp?.backup)results.push(mcp);
     for(const {file,backup} of results.reverse()){
       if(!backup)continue;
       try{await rollback(file,backup);}catch{conflicts.push(file);}
@@ -225,7 +248,7 @@ export async function installPieces({client,state,skill=true,recallHook,memoryRu
 
 // Uninstall: unregister the hook, then remove the files setup copied. The skill
 // is removed only when it is byte-identical to the bundled copy.
-export async function removePieces({client,apply=false,home,env}){
+export async function removePieces({client,apply=false,home,env,keepKey=false,references=[]}){
   const where=locations(client,{home,env}),results=[];
   if(where.hooksFile){
     const template=await bundled.template(client),entries=hookEntries(template,{command:'node'});
@@ -246,7 +269,14 @@ export async function removePieces({client,apply=false,home,env}){
   }
   const skill=await bundled.skill();
   let skillNow=null;try{skillNow=(await readFile(where.skillFile,'utf8')).replace(/\r\n/g,'\n');}catch{}
-  const files=[where.bridgeScript,where.stateFile];
+  const files=[where.bridgeScript];
+  if(!keepKey){
+    files.push(where.stateFile);
+    if(where.legacyStateFile){
+      files.push(where.legacyStateFile);
+      for(const ref of references)files.push(connectionStateFile(where,ref));
+    }
+  }
   if(where.hooksFile)files.push(where.hookScript);
   if(skillNow!==null){if(skillNow===skill)files.push(where.skillFile);else results.push({piece:'skill',file:where.skillFile,changed:false,kept:'differs from the bundled skill; left in place'});}
   for(const file of files){

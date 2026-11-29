@@ -8,9 +8,15 @@ import {readFile,lstat,open,rename,unlink,mkdir} from 'node:fs/promises';
 import {resolve,dirname,basename} from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
 
-// Hook settings, the skill, the copied runtimes and their secret-free state.
-// MCP entries are written by each client's own `mcp add` command, not here.
-export const SUPPORTED_TARGETS=['settings.json','hooks.json','heurchain.json','mcp-config.json','mcp_config.json','GEMINI.md','SKILL.md','heurchain-recall-hook.mjs','heurchain-mcp-bridge.mjs','client.json'];
+// Hook settings, MCP configuration, the skill, runtimes and connection state.
+export const SUPPORTED_TARGETS=['settings.json','hooks.json','heurchain.json','mcp-config.json','mcp_config.json','GEMINI.md','SKILL.md','heurchain-recall-hook.mjs','heurchain-mcp-bridge.mjs','client.json','active.json','.claude.json','config.toml'];
+async function releaseLock(handle,lock,temporary){
+  for(const cleanup of [()=>handle.close(),()=>unlink(temporary),()=>unlink(lock)]){
+    try{await cleanup();}catch(error){
+      if(error.code!=='ENOENT')process.emitWarning('Could not clean up setup lock or temporary file near '+lock);
+    }
+  }
+}
 const digest=value=>createHash('sha256').update(value).digest('hex');
 
 async function snapshot(file){
@@ -51,7 +57,7 @@ export async function transact(file,transform,{apply=false,createParents=false,v
     if(current.exists!==before.exists||digest(current.text)!==digest(before.text))throw Error('Configuration changed concurrently; target left untouched.');
     await rename(temporary,file);
     return {changed:true,applied:true,backup};
-  }finally{await handle.close();await unlink(temporary).catch(e=>{if(e.code!=='ENOENT')throw e;});await unlink(lock);}
+  }finally{await releaseLock(handle,lock,temporary);}
 }
 
 export async function rollback(file,backup){
@@ -63,5 +69,5 @@ export async function rollback(file,backup){
     if(record.file!==file||!saved.exists||digest(saved.text)!==record.beforeHash||!current.exists||digest(current.text)!==record.afterHash)throw Error('Target or backup changed; rollback requires manual review.');
     if(record.beforeExists){await exclusive(temporary,saved.text,record.mode);await rename(temporary,file);}else await unlink(file);
     return {restored:true};
-  }finally{await handle.close();await unlink(temporary).catch(e=>{if(e.code!=='ENOENT')throw e;});await unlink(lock);}
+  }finally{await releaseLock(handle,lock,temporary);}
 }

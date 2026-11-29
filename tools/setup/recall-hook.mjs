@@ -87,11 +87,16 @@ export function formatContext(rows, {maxChars}) {
   return body ? header + body + footer : '';
 }
 
-export const VARIABLE = /^HEURCHAIN_LOCAL_[A-Z0-9]{2,24}_KEY$/;
+export const VARIABLE = /^HEURCHAIN_LOCAL_[A-Z0-9]{2,24}_KEY(?:_[A-F0-9]{32})?$/;
+const isConnectionReference = variable => /_KEY_[A-F0-9]{32}$/.test(variable);
 // Where setup stored the key, for clients that start without it in their environment.
 export function storedKey(variable, {platform = process.platform, home = homedir(), run = spawnSync} = {}) {
   if (!VARIABLE.test(String(variable))) return '';
   try {
+    if (isConnectionReference(variable)) {
+      const key = readFileSync(join(home, '.heurchain', 'keys', variable), 'utf8').trim();
+      return /^hc_[0-9a-f]{32}$/.test(key) ? key : '';
+    }
     if (platform === 'win32') {
       const r = run('reg', ['query', 'HKCU\\Environment', '/v', variable], {encoding: 'utf8', windowsHide: true, timeout: 3000});
       const m = String(r.stdout || '').match(new RegExp('^\\s*' + variable + '\\s+REG_(?:EXPAND_)?SZ\\s+(\\S+)\\s*$', 'm'));
@@ -117,13 +122,15 @@ function endpointOf(state) {
 export async function recall(event, {state, env = process.env, fetchImpl = globalThis.fetch, readStored = storedKey} = {}) {
   if (OFF_VALUES.has(String(env.HEURCHAIN_RECALL_HOOK || '').trim().toLowerCase()) || state.enabled === false) return null;
   if (!event || !isPromptEvent(event) || typeof event.prompt !== 'string' || !needsRecall(event.prompt)) return null;
-  const key = env[state.variable] || readStored(state.variable);
+  const key = (!isConnectionReference(state.variable) && env[state.variable]) ||
+    readStored(state.variable, {home: state.credential_home || homedir()});
   if (!key) return null; // Not configured in this process: no lookup, no evidence.
   const timeoutMs = Math.min(Math.max(Number(state.timeout_ms) || 2500, 250), 8000);
   const limit = Math.min(Math.max(Number(state.limit) || 3, 1), 5);
   const minScore = Number.isFinite(Number(state.min_dense_score)) ? Number(state.min_dense_score) : 0.55;
   const response = await fetchImpl(endpointOf(state), {
     method: 'POST',
+    redirect: 'error',
     signal: AbortSignal.timeout(timeoutMs),
     headers: {
       'Content-Type': 'application/json', 'Accept': 'application/json, text/event-stream',

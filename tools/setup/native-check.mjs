@@ -113,11 +113,6 @@ function run(exe,argv,{env,cwd,timeout=90000}){
     p.stdout.on('data',d=>o+=d);p.stderr.on('data',d=>e+=d);p.on('close',code=>{clearTimeout(timer);r({code,stdout:o,stderr:e});});
   });
 }
-// Codex does not pass arbitrary environment variables to stdio MCP servers, so
-// its bridge relies on the stored key: on Windows that is the real user
-// environment. Codex cases therefore use the real store, refuse to overwrite an
-// existing variable, and remove the synthetic key afterwards.
-const realStore={persistKey,removeKey,hasKey,readKey:(v,o)=>storedKey(v,o)};
 async function connect(client,home,env,url,extra=[],store=fileStore){
   let output='';
   await setup(['connect','--client',client,'--tenant',TENANT,'--url',url,'--apply',...extra],{env:{...env,HEURCHAIN_API_KEY:KEY},home,out:t=>output+=t,keyStore:store});
@@ -156,7 +151,7 @@ async function claudeCase(version,prompt,{mode='ok',variant='default'}={}){
     if(variant==='opt-out')setupResult=await connect('claude',home,env,url,['--no-recall-hook']);
     const settings=JSON.parse(await readFile(where.hooksFile,'utf8'));
     const bash=['C:/Program Files/Git/bin/bash.exe',process.env.HEURCHAIN_NATIVE_GIT_BASH].filter(Boolean).find(existsSync);
-    const runEnv={...env,HEURCHAIN_LOCAL_CLAUDE_KEY:KEY,ANTHROPIC_BASE_URL:`http://127.0.0.1:${model.address().port}`,ANTHROPIC_API_KEY:'synthetic-local-key',
+    const runEnv={...env,ANTHROPIC_BASE_URL:`http://127.0.0.1:${model.address().port}`,ANTHROPIC_API_KEY:'synthetic-local-key',
       DISABLE_TELEMETRY:'1',DISABLE_ERROR_REPORTING:'1',DISABLE_AUTOUPDATER:'1',ENABLE_CLAUDEAI_MCP_SERVERS:'false',CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:'1',CLAUDE_CODE_DISABLE_AUTO_MEMORY:'1',
       ...(variant==='env-off'?{HEURCHAIN_RECALL_HOOK:'off'}:{}),...(bash?{CLAUDE_CODE_GIT_BASH_PATH:bash}:{})};
     const extra=variant==='tool'?['--allowedTools','mcp__heurchain-local__heurchain_search']:[];
@@ -199,24 +194,22 @@ async function codexCase(version,prompt,{mode='ok',variant='default',trusted=tru
     await writeFile(join(env.CODEX_HOME,'config.toml'),config);
     const where=locations('codex',{home,env});
     await writeFile(where.hooksFile,JSON.stringify({hooks:{Stop:[{hooks:[{type:'command',command:'node -e "0"'}]}]}},null,2)+'\n');
-    if(process.platform==='win32'&&await hasKey('HEURCHAIN_LOCAL_CODEX_KEY'))throw Error('HEURCHAIN_LOCAL_CODEX_KEY already exists in the user environment; run native-check on a machine or account without a real Codex setup.');
-    const store=process.platform==='win32'?realStore:fileStore;
-    let setupResult=await connect('codex',home,env,url,[],store);
-    if(variant==='opt-out')setupResult=await connect('codex',home,env,url,['--no-recall-hook'],store);
+    let setupResult=await connect('codex',home,env,url);
+    if(variant==='opt-out')setupResult=await connect('codex',home,env,url,['--no-recall-hook']);
     // codex mcp add appended its table to config.toml; keep it and add trust state.
     config=await readFile(join(env.CODEX_HOME,'config.toml'),'utf8');
     const mcpTable=/\[mcp_servers\.heurchain_local\]/.test(config);
     let reviewed=[];
     if(trusted&&variant!=='opt-out'){const t=await codexTrust(codexExe,{env,work,where,config});config=t.config;reviewed=t.reviewed;await writeFile(join(env.CODEX_HOME,'config.toml'),config);}
     const hooks=JSON.parse(await readFile(where.hooksFile,'utf8'));
-    const r=await run(codexExe,['--no-daemon','exec','--json','--ephemeral','--skip-git-repo-check','--ignore-rules',prompt],{env:{...env,HEURCHAIN_LOCAL_CODEX_KEY:KEY},cwd:work});
+    const r=await run(codexExe,['--no-daemon','exec','--json','--ephemeral','--skip-git-repo-check','--ignore-rules',prompt],{env,cwd:work});
     const answers=r.stdout.split('\n').filter(Boolean).map(l=>{try{return JSON.parse(l);}catch{return null;}}).filter(e=>e?.type==='item.completed'&&e.item?.type==='agent_message').map(e=>e.item.text);
     return {client:'codex',version,case:(trusted?'':'untrusted-')+(variant==='default'?(mode==='fail'?'heurchain-unavailable':prompt===NEEDED?'memory-needed':'self-contained'):variant),
       exit:r.code,recall_enabled:setupResult.recall.enabled,recall_source:setupResult.recall.source,trusted_hooks:reviewed,hook_version:setupResult.recall_hook?.version??null,
       mcp_table_written:mcpTable,unrelated_hooks_kept:hooks.hooks?.Stop?.length===1,hook_registrations:(hooks.hooks?.UserPromptSubmit||[]).length,
       lookups:hookCount(log),bridge_calls:bridgeTools(log),first_request:requests[0]||null,requests:requests.length,answer_has_fact:answers.some(a=>a.includes(FACT)),
       diagnostics:/hook/i.test(r.stderr)?r.stderr.split('\n').filter(l=>/hook/i.test(l)).slice(0,4).map(l=>l.slice(0,300)):[]};
-  }finally{px.close();model.close();if(process.platform==='win32')await removeKey('HEURCHAIN_LOCAL_CODEX_KEY').catch(()=>{});await rm(home,{recursive:true,force:true}).catch(()=>{});}
+  }finally{px.close();model.close();await rm(home,{recursive:true,force:true}).catch(()=>{});}
 }
 
 function verdict(row){

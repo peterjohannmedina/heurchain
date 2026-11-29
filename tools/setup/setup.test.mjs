@@ -7,12 +7,12 @@ import {existsSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname,join} from 'node:path';
 import {needsRecall,redact,queryFor,recall,formatContext} from './recall-hook.mjs';
-import {headersFor,forward} from './mcp-bridge.mjs';
-import {mergeHooks,validateHooks,hookEntries,commandLine,installPieces,removePieces,locations,clientState,bundled,mergeRulesBlock,memoryRulesBlock} from './install.mjs';
+import {headersFor,forward,storedKey} from './mcp-bridge.mjs';
+import {mergeHooks,validateHooks,hookEntries,commandLine,installPieces,removePieces,locations,connectionStateFile,clientState,bundled,mergeRulesBlock,memoryRulesBlock} from './install.mjs';
 import {transact,rollback} from './configure.mjs';
 import {recallDefault,registerMcp,removeMcp,serverFor,mergeMcpJson} from './clients.mjs';
-import {parse,endpointFor,recallChoice} from './cli.mjs';
-import {persistKey,removeKey,hasKey} from './credentials.mjs';
+import {parse,endpointFor,recallChoice,main} from './cli.mjs';
+import {persistKey,removeKey,hasKey,connectionReferences} from './credentials.mjs';
 
 const KEY='hc_'+'a'.repeat(32),TENANT='00000000-0000-4000-8000-000000000001';
 const profile=async()=>{const home=await mkdtemp(join(tmpdir(),'hc-setup-test-'));return {home,env:{PATH:process.env.PATH,CODEX_HOME:join(home,'.codex')}};};
@@ -158,19 +158,38 @@ test('recall defaults: on only for qualified builds and runtimes', () => {
   assert.equal(recallDefault('codex',null,'windows').enabled,false);
 });
 
-test('MCP registration: identical entry is a no-op, a changed one is replaced', async () => {
-  const calls=[];const server={command:node,args:['/b','--state','/s']};
-  let current={command:node,args:['/old']};
-  const runImpl=async(name,args)=>{calls.push(args.slice(0,2).join(' '));
-    if(args[1]==='get')return current?{code:0,stdout:JSON.stringify({transport:{type:'stdio',...current}})}:{code:1,stdout:''};
-    if(args[1]==='remove'){current=null;return {code:0};}
-    if(args[1]==='add'){current={command:args[4],args:args.slice(5)};return {code:0};}
-    return {code:1};};
-  const r=await registerMcp('codex',server,{apply:true,env:{},runImpl});
-  assert.equal(r.replaced,true);assert.deepEqual(current,server);
-  calls.length=0;
-  assert.equal((await registerMcp('codex',server,{apply:true,env:{},runImpl})).changed,false);
-  assert.deepEqual(calls,['mcp get']);
+test('Codex stages a native MCP update and preserves settings on failure', async () => {
+  const {home,env}=await profile();
+  try{
+    await mkdir(env.CODEX_HOME);
+    const file=join(env.CODEX_HOME,'config.toml'),original='[unrelated]\nkeep = true\n';
+    await writeFile(file,original);
+    const server={command:node,args:['/b','--state','/s']};
+    let mode='fail';
+    const runImpl=async(name,args,{env:cliEnv})=>{
+      const staged=cliEnv.CODEX_HOME!==env.CODEX_HOME;
+      const target=join(cliEnv.CODEX_HOME,'config.toml');
+      const text=await readFile(target,'utf8');
+      if(args[1]==='add'){
+        assert.ok(staged);
+        await writeFile(target,text+'# changed staged config\n');
+        return {code:mode==='fail'?1:0};
+      }
+      assert.equal(args[1],'get');
+      const entry=text===original||mode==='invalid'?{command:node,args:['/old']}:server;
+      return {code:0,stdout:JSON.stringify({transport:{type:'stdio',...entry}})};
+    };
+    const opts={apply:true,home,env,runImpl};
+    await assert.rejects(registerMcp('codex',server,opts),/mcp add failed/);
+    assert.equal(await readFile(file,'utf8'),original);
+    mode='invalid';
+    await assert.rejects(registerMcp('codex',server,opts),/expected MCP entry/);
+    assert.equal(await readFile(file,'utf8'),original);
+    mode='valid';
+    assert.equal((await registerMcp('codex',server,opts)).replaced,true);
+    assert.equal(await readFile(file,'utf8'),original+'# changed staged config\n');
+    assert.equal((await registerMcp('codex',server,opts)).changed,false);
+  }finally{await rm(home,{recursive:true,force:true});}
 });
 
 test('CLI arguments: strict options and safe URLs', () => {
@@ -354,4 +373,104 @@ test('explicit recall preference survives an upgrade until changed', () => {
   assert.equal(recallChoice('claude','2.1.329','windows',{},'opt-out').enabled,false);
   assert.equal(recallChoice('codex','0.170.0','macos',{'--no-recall-hook':true},'opt-in').source,'opt-out');
   assert.equal(recallChoice('copilot',null,'macos',{},'opt-in').enabled,false);
+});
+
+
+test('connect keeps a verified endpoint and credential paired through reconfiguration and failures', async () => {
+  const {home,env}=await profile();
+  try{
+    const client='claude',where=locations(client,{home,env});
+    const legacy='HEURCHAIN_LOCAL_CLAUDE_KEY',newKey='hc_'+'b'.repeat(32);
+    const oldBase='http://127.0.0.1:19001',newBase='http://127.0.0.1:19002';
+    const oldEndpoint=endpointFor(oldBase).endpoint,newEndpoint=endpointFor(newBase).endpoint;
+    const mcpFile=join(home,'.claude.json');
+    const oldState=JSON.stringify(clientState({client,endpoint:oldEndpoint,tenantId:TENANT,variable:legacy}));
+    await mkdir(where.dir,{recursive:true});
+    await writeFile(where.legacyStateFile,oldState);
+    await persistKey(legacy,KEY,{home,platform:'linux'});
+    await registerMcp(client,serverFor(client,{endpoint:oldEndpoint,home,env,node,platform:'linux'}),{apply:true,home,env});
+    const originalMcp=await readFile(mcpFile,'utf8');
+    let fetched=0;
+    const opts={home,env,node,platform:'linux',out:()=>{},runImpl:async()=>({code:1}),
+      fetchImpl:async(url,request)=>{
+        fetched++;
+        assert.equal(request.redirect,'error');
+        const expected=url.startsWith(newBase)?newKey:KEY;
+        assert.ok(url.startsWith(newBase)||url.startsWith(oldBase));
+        assert.equal(request.headers?.['X-HeurChain-API-Key'],url.endsWith('/health')?undefined:expected);
+        if(url.endsWith('/health'))return Response.json({version:'fixture'});
+        return Response.json({result:{tools:[{name:'heurchain_search'},{name:'heurchain_store'}]}});
+      }};
+    const connect=(url,key,overrides={})=>main(['connect','--client',client,'--tenant',TENANT,'--url',url,'--apply'],
+      {...opts,env:{...env,...(key===undefined?{}:{HEURCHAIN_API_KEY:key})},...overrides});
+    const store={persistKey,removeKey,hasKey,readKey:storedKey};
+    await assert.rejects(connect(newBase),/for this broker and tenant/);
+    assert.equal(fetched,0);
+    for(const [overrides,expected] of [
+      [{keyStore:{...store,persistKey:async(...args)=>{await persistKey(...args);throw Error('fixture stage write failure');}}},/stage write failure/],
+      [{keyStore:{...store,readKey:(name,options)=>name===legacy?storedKey(name,options):''}},/verify staged/],
+      [{register:async()=>{throw Error('fixture registration failure');}},/registration failure/],
+      [{register:async(...args)=>{
+        const result=await registerMcp(...args);
+        // Fail the final publish after native registration, so its rollback
+        // and the staged helper state must both be covered.
+        await writeFile(where.stateFile+'.hc-setup.lock','fixture');
+        return result;
+      }},/holds .*lock/],
+    ]){
+      await assert.rejects(connect(newBase,newKey,overrides),expected);
+      await rm(where.stateFile+'.hc-setup.lock',{force:true});
+      assert.equal(await readFile(mcpFile,'utf8'),originalMcp);
+      assert.equal(await readFile(where.legacyStateFile,'utf8'),oldState);
+      assert.equal(storedKey(legacy,{home,platform:'linux'}),KEY);
+      assert.equal(existsSync(where.stateFile),false);
+      assert.deepEqual(await connectionReferences(client,home),[]);
+    }
+
+    let activation;
+    await connect(newBase,newKey,{out:text=>activation=JSON.parse(text)});
+    let active=JSON.parse(await readFile(where.stateFile,'utf8'));
+    assert.equal(active.endpoint,newEndpoint);
+    assert.equal(storedKey(active.variable,{home,env:{[active.variable]:KEY}}),newKey);
+    const snapshot=connectionStateFile(where,active.variable);
+    const helperState=JSON.parse(await readFile(snapshot,'utf8'));
+    const registered=JSON.parse(await readFile(mcpFile,'utf8')).mcpServers['heurchain-local'];
+    assert.equal(registered.url,helperState.endpoint);
+    assert.ok(registered.headersHelper.includes(active.variable));
+    assert.equal(helperState.variable,active.variable);
+    assert.equal(await readFile(where.legacyStateFile,'utf8'),oldState);
+    assert.equal(storedKey(legacy,{home,platform:'linux'}),KEY);
+    assert.ok(!JSON.stringify(activation).includes(newKey));
+
+    const firstRef=active.variable;
+    await connect(newBase,undefined);
+    assert.deepEqual(await connectionReferences(client,home),[firstRef]);
+    await connect(oldBase,KEY);
+    active=JSON.parse(await readFile(where.stateFile,'utf8'));
+    assert.notEqual(active.variable,firstRef);
+    assert.equal(active.endpoint,oldEndpoint);
+    assert.equal(storedKey(active.variable,{home}),KEY);
+    assert.deepEqual(JSON.parse(await readFile(snapshot,'utf8')),helperState);
+    assert.equal(storedKey(firstRef,{home}),newKey);
+
+    await main(['uninstall','--client',client,'--apply'],opts);
+    assert.deepEqual(await connectionReferences(client,home),[]);
+    assert.equal(existsSync(snapshot),false);
+  }finally{await rm(home,{recursive:true,force:true});}
+});
+
+test('a failed fresh activation leaves no active pair or staged key', async () => {
+  const {home,env}=await profile();
+  try{
+    const client='copilot',where=locations(client,{home,env});
+    const args=['connect','--client',client,'--tenant',TENANT,'--apply'];
+    const opts={home,env:{...env,HEURCHAIN_API_KEY:KEY},node,platform:'linux',out:()=>{},
+      fetchImpl:async()=>Response.json({result:{tools:[{name:'heurchain_search'},{name:'heurchain_store'}]}}),
+      register:async()=>{throw Error('fixture registration failure');}};
+    await assert.rejects(main(args,opts),/registration failure/);
+    assert.equal(existsSync(where.stateFile),false);
+    assert.equal(existsSync(where.mcpFile),false);
+    assert.equal(existsSync(where.bridgeScript),false);
+    assert.deepEqual(await connectionReferences(client,home),[]);
+  }finally{await rm(home,{recursive:true,force:true});}
 });

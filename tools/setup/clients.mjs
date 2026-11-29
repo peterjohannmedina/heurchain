@@ -1,12 +1,12 @@
 // Client detection, the recall-hook qualification list, and MCP registration.
-// Claude Code and Codex use their own `mcp` commands; Copilot in VS Code and
+// Codex stages its own `mcp` commands. Claude Code, Copilot in VS Code and
 // Antigravity read a JSON file, which setup merges under one owned name; Muse
 // Code uses `muse mcp add --user`. Every path preserves unrelated entries.
-import {mkdtemp,readFile,rm} from 'node:fs/promises';
+import {mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import os from 'node:os';
 import {spawnClient} from './winspawn.mjs';
-import {commandLine,locations,CLIENTS} from './install.mjs';
+import {commandLine,connectionStateFile,locations,CLIENTS} from './install.mjs';
 import {transact} from './configure.mjs';
 
 export {CLIENTS};
@@ -65,17 +65,16 @@ export async function detect(client,{env=process.env,runImpl=run}={}){
 // that prints the key header at connect time. Codex, Copilot, Antigravity and
 // Muse: the stdio bridge, which reads the key where setup stored it. No entry
 // puts the key in a config file.
-export function serverFor(client,{endpoint,home,env,node,platform}){
+export function serverFor(client,{endpoint,reference,home,env,node,platform}){
   const where=locations(client,{home,env});
-  if(client==='claude')return {type:'http',url:endpoint,headersHelper:commandLine(where.bridgeScript,where.stateFile,{node,env,platform,extra:' --print-headers'})};
+  if(client==='claude')return {type:'http',url:endpoint,headersHelper:commandLine(where.bridgeScript,reference?connectionStateFile(where,reference):where.legacyStateFile,{node,env,platform,extra:' --print-headers'})};
   const bridge={command:node,args:[where.bridgeScript,'--state',where.stateFile]};
   if(client==='copilot')return {type:'stdio',...bridge,tools:['*']};
   return bridge;
 }
 
-async function claudeEntry({home,env}){
-  const file=env.CLAUDE_CONFIG_DIR?join(env.CLAUDE_CONFIG_DIR,'.claude.json'):join(home,'.claude.json');
-  try{return JSON.parse(await readFile(file,'utf8'))?.mcpServers?.[MCP_NAME.claude]??null;}catch(e){if(e.code==='ENOENT')return null;throw Error('Could not read the Claude Code user configuration to compare the existing entry.');}
+function claudeConfig({home,env}){
+  return join(env.CLAUDE_CONFIG_DIR||home,'.claude.json');
 }
 async function codexEntry({env,runImpl}){
   const r=await runImpl('codex',['mcp','get',MCP_NAME.codex,'--json'],{env});
@@ -101,20 +100,26 @@ async function jsonEntry(file,name){
   try{const data=JSON.parse(await readFile(file,'utf8'));return data?.mcpServers?.[name]??null;}catch(e){if(e.code==='ENOENT')return null;throw Error('Could not read '+file+' to compare the existing entry.');}
 }
 async function registerJson(client,server,{apply,home,env}){
-  const where=locations(client,{home,env}),current=await jsonEntry(where.mcpFile,MCP_NAME[client]);
-  if(current&&same(current,server))return {file:where.mcpFile,changed:false};
-  if(!apply)return {file:where.mcpFile,changed:true,applied:false,replaces:Boolean(current)};
-  const r=await transact(where.mcpFile,text=>mergeMcpJson(text,MCP_NAME[client],server),{apply:true,createParents:true,validate:(after)=>{
+  const file=client==='claude'?claudeConfig({home,env}):locations(client,{home,env}).mcpFile;
+  const current=await jsonEntry(file,MCP_NAME[client]);
+  if(current&&same(current,server))return {file,changed:false};
+  if(!apply)return {file,changed:true,applied:false,replaces:Boolean(current)};
+  const r=await transact(file,text=>{
+    const entry=text.trim()?JSON.parse(text)?.mcpServers?.[MCP_NAME[client]]??null:null;
+    if(!same(entry,current))throw Error('MCP entry changed during setup.');
+    return mergeMcpJson(text,MCP_NAME[client],server);
+  },{apply:true,createParents:true,validate:(after)=>{
     let data;try{data=JSON.parse(after);}catch{throw Error('MCP configuration would not parse; nothing was written.');}
     if(!same(data?.mcpServers?.[MCP_NAME[client]],server))throw Error('MCP configuration would not hold the expected entry; nothing was written.');
   }});
-  return {file:where.mcpFile,changed:true,applied:true,replaced:Boolean(current),...r};
+  return {file,changed:true,applied:true,replaced:Boolean(current),...r};
 }
 async function removeJson(client,{apply,home,env}){
-  const where=locations(client,{home,env}),current=await jsonEntry(where.mcpFile,MCP_NAME[client]);
+  const file=client==='claude'?claudeConfig({home,env}):locations(client,{home,env}).mcpFile;
+  const current=await jsonEntry(file,MCP_NAME[client]);
   if(!current)return {changed:false};
   if(!apply)return {changed:true,applied:false};
-  await transact(where.mcpFile,text=>mergeMcpJson(text,MCP_NAME[client],null,{remove:true}),{apply:true,createParents:true,validate:(after)=>{
+  await transact(file,text=>mergeMcpJson(text,MCP_NAME[client],null,{remove:true}),{apply:true,createParents:true,validate:(after)=>{
     let data;try{data=JSON.parse(after);}catch{throw Error('MCP configuration would not parse; nothing was written.');}
     if(data?.mcpServers?.[MCP_NAME[client]]!==undefined)throw Error('MCP entry would remain; nothing was written.');
   }});
@@ -164,35 +169,47 @@ async function removeMuse({apply,home=os.homedir(),env,runImpl}){
   if(!current)return {changed:false};
   if(!apply)return {changed:true,applied:false};
   const r=await runImpl('muse',['mcp','remove',MCP_NAME.muse,'--user'],{env});
-  return {changed:r.code===0,applied:r.code===0};
+  if(r.code!==0)throw Error('MCP removal failed.');
+  return {changed:true,applied:true};
 }
 
-// Add or update the entry. An identical entry is left alone (repeat setup); a
-// different one is removed and re-added (upgrade). Other entries are untouched.
+// Stage Codex's native config update away from the active file. A native
+// command failure or unexpected entry never displaces an existing server.
 export async function registerMcp(client,server,{apply=false,home=os.homedir(),env=process.env,runImpl=run}={}){
-  if(client==='copilot'||client==='antigravity')return registerJson(client,server,{apply,home,env});
   if(client==='muse')return registerMuse(server,{apply,home,env,runImpl});
-  const current=client==='claude'?await claudeEntry({home,env}):await codexEntry({env,runImpl});
-  const wanted=client==='claude'?server:{command:server.command,args:server.args};
-  const label=client==='claude'?'Claude Code user config (claude mcp add-json --scope user)':'$CODEX_HOME/config.toml (codex mcp add)';
-  if(current&&same(current,wanted))return {file:label,changed:false};
-  if(!apply)return {file:label,changed:true,applied:false,replaces:Boolean(current)};
-  if(current){const r=await removeMcp(client,{apply:true,env,runImpl,home});if(!r.changed)throw Error('Could not remove the old '+MCP_NAME[client]+' entry.');}
-  const r=client==='claude'
-    ?await runImpl('claude',['mcp','add-json','--scope','user',MCP_NAME.claude,JSON.stringify(server)],{env})
-    :await runImpl('codex',['mcp','add',MCP_NAME.codex,'--',server.command,...server.args],{env});
-  if(r.code!==0)throw Error(`${client} mcp add failed: `+String(r.stderr||r.stdout).trim().slice(0,200));
-  const after=client==='claude'?await claudeEntry({home,env}):await codexEntry({env,runImpl});
-  if(!after||!same(after,wanted))throw Error('The client did not save the expected '+MCP_NAME[client]+' entry; review it with `'+client+' mcp get '+MCP_NAME[client]+'`.');
-  return {file:label,changed:true,applied:true,replaced:Boolean(current)};
+  if(client!=='codex')return registerJson(client,server,{apply,home,env});
+  const file=join(env.CODEX_HOME||join(home,'.codex'),'config.toml');
+  const current=await codexEntry({env,runImpl});
+  const wanted={command:server.command,args:server.args};
+  if(current&&same(current,wanted))return {file,changed:false};
+  if(!apply)return {file,changed:true,applied:false,replaces:Boolean(current)};
+
+  const original=await readFile(file,'utf8').catch(error=>{if(error.code==='ENOENT')return '';throw error;});
+  const stage=await mkdtemp(join(os.tmpdir(),'hc-codex-mcp-'));
+  const stagedEnv={...env,CODEX_HOME:stage},stagedFile=join(stage,'config.toml');
+  let updated;
+  try{
+    await writeFile(stagedFile,original,{mode:0o600});
+    const r=await runImpl('codex',['mcp','add',MCP_NAME.codex,'--',server.command,...server.args],{env:stagedEnv});
+    if(r.code!==0)throw Error('codex mcp add failed.');
+    const after=await codexEntry({env:stagedEnv,runImpl});
+    if(!after||!same(after,wanted))throw Error('Codex did not save the expected MCP entry in the staged config.');
+    updated=await readFile(stagedFile,'utf8');
+  }finally{await rm(stage,{recursive:true,force:true});}
+  const r=await transact(file,text=>{
+    if(text!==original)throw Error('Codex configuration changed during setup.');
+    return updated;
+  },{apply:true,createParents:true});
+  return {file,...r,replaced:Boolean(current)};
 }
 
 export async function removeMcp(client,{apply=false,home=os.homedir(),env=process.env,runImpl=run}={}){
-  if(client==='copilot'||client==='antigravity')return removeJson(client,{apply,home,env});
+  if(client!=='codex'&&client!=='muse')return removeJson(client,{apply,home,env});
   if(client==='muse')return removeMuse({apply,home,env,runImpl});
-  const current=client==='claude'?await claudeEntry({home,env}):await codexEntry({env,runImpl});
+  const current=await codexEntry({env,runImpl});
   if(!current)return {changed:false};
   if(!apply)return {changed:true,applied:false};
-  const r=client==='claude'?await runImpl('claude',['mcp','remove','--scope','user',MCP_NAME.claude],{env}):await runImpl('codex',['mcp','remove',MCP_NAME.codex],{env});
-  return {changed:r.code===0,applied:r.code===0};
+  const r=await runImpl('codex',['mcp','remove',MCP_NAME.codex],{env});
+  if(r.code!==0)throw Error('MCP removal failed.');
+  return {changed:true,applied:true};
 }

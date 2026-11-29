@@ -2,12 +2,14 @@
 // One local flow for a self-hosted HeurChain broker: MCP entry, heurchain-memory
 // skill and, where the client has a qualified contract, automatic recall.
 // Node built-ins only. Dry run unless --apply. See docs/agent-setup.md.
-import {readFile} from 'node:fs/promises';
+import {mkdir,open,readFile,unlink} from 'node:fs/promises';
+import {join} from 'node:path';
 import os from 'node:os';
 import {rollback} from './configure.mjs';
 import {CLIENTS,installPieces,removePieces,clientState,locations} from './install.mjs';
 import {detect,recallDefault,runtimeOf,serverFor,registerMcp,removeMcp,QUALIFIED,NAMES,MCP_NAME} from './clients.mjs';
-import {persistKey,removeKey,hasKey,variableFor,KEY} from './credentials.mjs';
+import {storedKey} from './mcp-bridge.mjs';
+import {persistKey,removeKey,hasKey,variableFor,connectionReference,connectionReferences,KEY,STAGED} from './credentials.mjs';
 
 export const SETUP_VERSION='0.2.0-oss.1';
 const help=`HeurChain self-hosted agent setup ${SETUP_VERSION} (Node 20 or later)
@@ -70,11 +72,11 @@ export function endpointFor(base){
 // Read-only checks before anything changes: the broker answers, the key and
 // tenant are accepted, and the tools setup relies on are exposed.
 export async function preflight({base,endpoint,tenantId,key,fetchImpl=fetch}){
-  const health=await fetchImpl(base+'/health',{signal:AbortSignal.timeout(5000)}).then(async r=>({status:r.status,body:await r.json().catch(()=>({}))})).catch(e=>({status:0,error:e.message}));
+  const health=await fetchImpl(base+'/health',{redirect:'error',signal:AbortSignal.timeout(5000)}).then(async r=>({status:r.status,body:await r.json().catch(()=>({}))})).catch(e=>({status:0,error:e.message}));
   if(health.status!==200)fail('E_BROKER','The broker did not answer GET /health at '+base+'.');
   const headers={'Content-Type':'application/json','Accept':'application/json, text/event-stream','X-HeurChain-API-Key':key,'X-HeurChain-Tenant':tenantId};
   const rpc=async(id,method,params)=>{
-    const r=await fetchImpl(endpoint,{method:'POST',headers,body:JSON.stringify({jsonrpc:'2.0',id,method,params}),signal:AbortSignal.timeout(10000)});
+    const r=await fetchImpl(endpoint,{method:'POST',redirect:'error',headers,body:JSON.stringify({jsonrpc:'2.0',id,method,params}),signal:AbortSignal.timeout(10000)});
     const text=await r.text();
     if(r.status===401||r.status===403)fail('E_AUTH','The broker refused this key and tenant (HTTP '+r.status+'). Check the tenant ID and key; nothing was changed.');
     if(!r.ok)fail('E_BROKER','MCP '+method+' answered HTTP '+r.status+'.');
@@ -101,9 +103,31 @@ export function recallChoice(client,version,runtime,options,prior){
   return {...fallback,source:'default'};
 }
 
+async function readClientState(where){
+  for(const file of [where.stateFile,where.legacyStateFile].filter(Boolean)){
+    try{return JSON.parse(await readFile(file,'utf8'));}
+    catch(error){if(error.code!=='ENOENT')throw error;}
+  }
+  return null;
+}
+
+async function withClientLock(where,operation){
+  await mkdir(where.dir,{recursive:true,mode:0o700});
+  const file=join(where.dir,'.connect.lock');
+  const handle=await open(file,'wx',0o600).catch(error=>{
+    if(error.code==='EEXIST')throw Error('Another setup run holds '+file+'.');
+    throw error;
+  });
+  try{return await operation();}
+  finally{
+    try{await handle.close();await unlink(file);}
+    catch{process.emitWarning('Could not remove setup lock '+file);}
+  }
+}
+
 // keyStore: injectable for tools/setup/native-check.mjs, which keeps its
 // synthetic key in the disposable profile instead of the user environment.
-export async function main(argv,{env=process.env,home=os.homedir(),platform=process.platform,node=process.execPath,out=console.log,keyStore={persistKey,removeKey,hasKey}}={}){
+export async function main(argv,{env=process.env,home=os.homedir(),platform=process.platform,node=process.execPath,out=console.log,keyStore={persistKey,removeKey,hasKey},fetchImpl=fetch,register=registerMcp,runImpl}={}){
   const {persistKey:persist,removeKey:unstore,hasKey:has}=keyStore;
   if(!argv.length||['--help','-h'].includes(argv[0])){out(help);return;}
   if(argv[0]==='--version'){out(SETUP_VERSION);return;}
@@ -112,42 +136,80 @@ export async function main(argv,{env=process.env,home=os.homedir(),platform=proc
   if(command==='rollback'){if(!options['--file']||!options['--backup'])fail('E_ARGUMENTS','--file and --backup are required.');out(JSON.stringify(await rollback(options['--file'],options['--backup'])));return;}
   if(!client)fail('E_ARGUMENTS','--client is required.');
   if(runtime==='unsupported')fail('E_UNSUPPORTED','This operating system is not supported.');
-  const variable=variableFor(client),where=locations(client,{home,env});
+  const where=locations(client,{home,env});
+  const apply=options['--apply']===true;
+  const execute=()=>runClient({command,options,client,runtime,where,apply,home,env,node,platform,out,persist,unstore,has,
+    lookup:keyStore.readKey||storedKey,fetchImpl,register,runImpl});
+  return apply?withClientLock(where,execute):execute();
+}
+
+async function runClient({command,options,client,runtime,where,apply,home,env,node,platform,out,persist,unstore,has,lookup,fetchImpl,register,runImpl}){
+  const legacy=variableFor(client),prior=await readClientState(where);
+  const priorRef=prior?.variable;
+  const variableBelongsToClient=priorRef===legacy||(STAGED.test(priorRef)&&priorRef.startsWith(legacy+'_'));
+  const priorVariable=variableBelongsToClient?priorRef:null;
   if(command==='status'){
-    let state=null;try{state=JSON.parse(await readFile(where.stateFile,'utf8'));}catch{}
-    let hooks='';try{hooks=await readFile(where.hooksFile,'utf8');}catch{}
-    const detected=await detect(client,{env});
-    out(JSON.stringify({client,runtime,detected,recall_default:recallDefault(client,detected.version,runtime),state,key_stored:await has(variable,{platform,home}),key_variable:variable,
+    let hooks='';try{if(where.hooksFile)hooks=await readFile(where.hooksFile,'utf8');}catch{}
+    const detected=await detect(client,{env,runImpl});
+    const variable=priorVariable||legacy;
+    out(JSON.stringify({client,runtime,detected,recall_default:recallDefault(client,detected.version,runtime),state:prior,key_stored:await has(variable,{platform,home}),key_variable:variable,
       recall_hook_registered:hooks.replaceAll('\\','/').includes(where.hookScript.replaceAll('\\','/')),hooks_file:where.hooksFile,mcp_name:MCP_NAME[client]}));
     return;
   }
-  const apply=options['--apply']===true;
   if(command==='uninstall'){
-    // The MCP entry goes first, so no entry is left pointing at a removed bridge.
-    const mcp=await removeMcp(client,{apply,home,env});
-    const pieces=await removePieces({client,apply,home,env});
-    const key=options['--keep-key']?{kept:true}:apply?await unstore(variable,{platform,home}):{would_remove:await has(variable,{platform,home})};
+    const keepKey=options['--keep-key']===true;
+    const references=await connectionReferences(client,home);
+    const mcp=await removeMcp(client,{apply,home,env,runImpl});
+    const pieces=await removePieces({client,apply,home,env,keepKey,references});
+    const variable=priorVariable||legacy;
+    let key;
+    if(keepKey)key={kept:true};
+    else if(apply){
+      const removed=await Promise.all([...new Set([legacy,...references,...(priorVariable?[priorVariable]:[])])].map(ref=>unstore(ref,{platform,home})));
+      key={removed:removed.some(result=>result?.removed)};
+    }else key={would_remove:references.length>0||await has(variable,{platform,home})};
     out(JSON.stringify({preview:!apply,client,mcp:{name:MCP_NAME[client],...mcp},...pieces,key:{variable,...key}}));
     return;
   }
-  // connect
-  if(!options['--tenant'])fail('E_ARGUMENTS','--tenant is required (the tenant_id returned by POST /admin/tenants).');
+
+  const tenantId=options['--tenant'];
+  if(!tenantId)fail('E_ARGUMENTS','--tenant is required (the tenant_id returned by POST /admin/tenants).');
   const {base,endpoint}=endpointFor(options['--url']||'http://127.0.0.1:8080');
+  const samePair=prior?.endpoint===endpoint&&prior?.tenant_id===tenantId&&priorVariable;
   let key=await readKey(options,env);
-  const stored=await has(variable,{platform,home});
-  if(key&&!KEY.test(key))fail('E_ARGUMENTS','The key does not look like a broker API key (hc_ followed by 32 hex characters).');
-  if(!key&&!stored)fail('E_ARGUMENTS','Provide the API key in HEURCHAIN_API_KEY or with --key-stdin. It is never printed.');
-  if(!key){const {storedKey}=await import('./mcp-bridge.mjs');key=(keyStore.readKey||storedKey)(variable,{env,platform,home});}
-  if(!key)fail('E_ARGUMENTS','The stored key could not be read; provide it again.');
-  const verified=await preflight({base,endpoint,tenantId:options['--tenant'],key});
-  const detected=await detect(client,{env}),version=detected.version||options['--client-version']||null;
-  let prior=null;
-  try{prior=JSON.parse(await readFile(where.stateFile,'utf8'));}catch(e){if(e.code!=='ENOENT')throw e;}
+  if(!key&&!samePair)fail('E_ARGUMENTS','Provide the API key in HEURCHAIN_API_KEY or with --key-stdin for this broker and tenant.');
+  const priorKey=samePair?await lookup(priorVariable,{env,platform,home}):'';
+  if(!key)key=priorKey;
+  if(!key)fail('E_ARGUMENTS','The stored key could not be read. Provide it again.');
+  if(!KEY.test(key))fail('E_ARGUMENTS','The key does not look like a broker API key (hc_ followed by 32 hex characters).');
+  const verified=await preflight({base,endpoint,tenantId,key,fetchImpl});
+  const clientEnv={...env};
+  delete clientEnv.HEURCHAIN_API_KEY;
+  const detected=await detect(client,{env:clientEnv,runImpl}),version=detected.version||options['--client-version']||null;
   const recall=recallChoice(client,version,runtime,options,prior?.recall_preference);
-  const state=clientState({client,endpoint,tenantId:options['--tenant'],variable,enabled:recall.enabled,recallPreference:recall.source==='default'?undefined:recall.source});
-  const {mcp,...pieces}=await installPieces({client,state,skill:!options['--no-skill'],recallHook:recall.enabled,memoryRules:options['--memory-rules']===true,apply,home,env,node,platform,
-    register:()=>registerMcp(client,serverFor(client,{endpoint,home,env,node,platform}),{apply,home,env})});
-  const keyResult=apply?(options['--key-stdin']||env.HEURCHAIN_API_KEY?await persist(variable,key,{platform,home}):{method:'reused stored key'}):{would_store:variable};
+  const reuse=STAGED.test(priorVariable)&&priorKey===key;
+  const variable=reuse?priorVariable:connectionReference(client);
+  const state=clientState({client,endpoint,tenantId,variable,credentialHome:home,enabled:recall.enabled,recallPreference:recall.source==='default'?undefined:recall.source});
+  let keyResult=reuse?{method:'reused stored key'}:{would_store:variable};
+  let installed;
+  let stageOwned=false;
+  try{
+    if(apply&&!reuse){
+      stageOwned=true;
+      try{keyResult=await persist(variable,key,{platform,home});}
+      catch(error){if(error.code==='EEXIST')stageOwned=false;throw error;}
+      if(await lookup(variable,{env:{},platform,home})!==key)throw Error('Could not verify staged broker credential.');
+    }
+    installed=await installPieces({client,state,skill:!options['--no-skill'],recallHook:recall.enabled,memoryRules:options['--memory-rules']===true,apply,home,env,node,platform,
+      register:()=>register(client,serverFor(client,{endpoint,reference:variable,home,env,node,platform}),{apply,home,env:clientEnv,runImpl})});
+  }catch(error){
+    if(stageOwned){
+      try{await unstore(variable,{platform,home});}
+      catch{throw Error(error.message+' Could not remove staged credential '+variable+'.');}
+    }
+    throw error;
+  }
+  const {mcp,...pieces}=installed;
   out(JSON.stringify({preview:!apply,client:NAMES[client],client_version:version,version_source:detected.version?'detected':version?'reported':'unknown',runtime,broker:{base,endpoint,...verified},
     key:{variable,...keyResult},mcp:{name:MCP_NAME[client],...mcp},...pieces,
     recall:{...recall,disclosure,credential:'the same tenant key as the MCP entry (this broker has no read-only keys); the hook only calls heurchain_search',review:pieces.recall_hook?.review||null},

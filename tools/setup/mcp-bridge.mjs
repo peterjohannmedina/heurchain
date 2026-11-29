@@ -3,7 +3,7 @@
 // (--print-headers), for a self-hosted broker.
 //
 // Canonical source: tools/setup/mcp-bridge.mjs. Setup copies this file into
-// ~/.heurchain/<client>/ so the API key never goes into a client config file and
+// ~/.heurchain/local/<client>/ so the API key never goes into a client config file and
 // a client started before setup (or from a desktop launcher) still finds it.
 // Node built-ins only.
 //
@@ -13,9 +13,8 @@
 //            (no id) get no output, as MCP stdio requires.
 //   state  : --state <file>, the secret-free JSON written by setup
 //            ({endpoint, tenant_id, variable}).
-// The key comes from the environment variable named in the state file, or where
-// setup stored it: the Windows user environment (HKCU\Environment) or
-// ~/.heurchain/credentials.env. It is never logged or written anywhere.
+// Connection references resolve only to their private key files. Older state
+// can still read the corresponding legacy credential during migration.
 import {readFileSync} from 'node:fs';
 import {spawnSync} from 'node:child_process';
 import {homedir} from 'node:os';
@@ -23,12 +22,17 @@ import {join} from 'node:path';
 import {createInterface} from 'node:readline';
 
 export const BRIDGE_VERSION = '1.0.0-oss.2';
-const VARIABLE = /^HEURCHAIN_LOCAL_[A-Z0-9]{2,24}_KEY$/;
+const VARIABLE = /^HEURCHAIN_LOCAL_[A-Z0-9]{2,24}_KEY(?:_[A-F0-9]{32})?$/;
 
+const isConnectionReference = variable => /_KEY_[A-F0-9]{32}$/.test(variable);
 export function storedKey(variable, {env = process.env, platform = process.platform, home = homedir(), run = spawnSync} = {}) {
   if (!VARIABLE.test(String(variable))) return '';
-  if (env[variable]) return env[variable];
+  if (!isConnectionReference(variable) && env[variable]) return env[variable];
   try {
+    if (isConnectionReference(variable)) {
+      const key = readFileSync(join(home, '.heurchain', 'keys', variable), 'utf8').trim();
+      return /^hc_[0-9a-f]{32}$/.test(key) ? key : '';
+    }
     if (platform === 'win32') {
       const r = run('reg', ['query', 'HKCU\\Environment', '/v', variable], {encoding: 'utf8', windowsHide: true, timeout: 3000});
       const m = String(r.stdout || '').match(new RegExp('^\\s*' + variable + '\\s+REG_(?:EXPAND_)?SZ\\s+(\\S+)\\s*$', 'm'));
@@ -74,7 +78,7 @@ export async function forward(line, {state, key, fetchImpl = globalThis.fetch, p
   // the headers arrive, so a failed body read is answered like a failed fetch.
   let response, text;
   try {
-    response = await fetchImpl(state.endpoint, {method: 'POST', headers, body: JSON.stringify(message), signal: AbortSignal.timeout(60000)});
+    response = await fetchImpl(state.endpoint, {method: 'POST', redirect: 'error', headers, body: JSON.stringify(message), signal: AbortSignal.timeout(60000)});
     text = await response.text();
   } catch (error) {
     return errorFor(message, 'HeurChain broker is unreachable: ' + String(error && error.message).slice(0, 120));
@@ -89,7 +93,7 @@ async function main() {
   const raw = at > 0 ? process.argv[at + 1] : '';
   const state = JSON.parse(readFileSync(raw.startsWith('~') ? join(homedir(), raw.slice(1)) : raw, 'utf8'));
   if (!/^https?:\/\//.test(String(state.endpoint || ''))) throw Error('State file has no broker endpoint.');
-  const key = storedKey(state.variable);
+  const key = storedKey(state.variable, {home: state.credential_home || homedir()});
   if (process.argv.includes('--print-headers')) {
     process.stdout.write(JSON.stringify(headersFor(state, key)));
     return;
