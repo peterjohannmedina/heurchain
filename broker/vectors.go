@@ -24,19 +24,21 @@ type storedVector struct {
 	Metadata         json.RawMessage     `json:"metadata"`
 	Text             string              `json:"text,omitempty"`
 	CreatedAt        string              `json:"created_at"`
+	CreatedAtState   string              `json:"created_at_state,omitempty"`
 	Model            string              `json:"embedding_model,omitempty"`
 	Namespace        string              `json:"namespace,omitempty"`
 }
 
 type searchResult struct {
-	ID        string          `json:"id"`
-	Score     float32         `json:"score"`
-	BM25Score *float64        `json:"bm25_score,omitempty"`
-	AgentID   string          `json:"agent_id,omitempty"`
-	Tags      []string        `json:"tags,omitempty"`
-	Metadata  json.RawMessage `json:"metadata"`
-	Text      string          `json:"text,omitempty"`
-	CreatedAt string          `json:"created_at"`
+	ID             string          `json:"id"`
+	Score          float32         `json:"score"`
+	BM25Score      *float64        `json:"bm25_score,omitempty"`
+	AgentID        string          `json:"agent_id,omitempty"`
+	Tags           []string        `json:"tags,omitempty"`
+	Metadata       json.RawMessage `json:"metadata"`
+	Text           string          `json:"text,omitempty"`
+	CreatedAt      string          `json:"created_at"`
+	CreatedAtState string          `json:"created_at_state,omitempty"`
 }
 
 // parseTags decodes the tags Redis hash field. Empty / malformed → nil.
@@ -85,8 +87,24 @@ func storeVec(ctx context.Context, rdb *redis.Client, tenantID string, sv stored
 	if err != nil {
 		return fmt.Errorf("marshal embedding: %w", err)
 	}
-	if sv.CreatedAt == "" {
-		sv.CreatedAt = time.Now().UTC().Format(time.RFC3339)
+	switch sv.CreatedAtState {
+	case "unknown":
+		if sv.CreatedAt != "" {
+			return fmt.Errorf("unknown created_at_state requires an empty created_at")
+		}
+	case "known":
+		// Input-only marker from the archive importer: an explicit timestamp
+		// must not be replaced by import time. storeMemoryFields normalizes it
+		// to an empty stored state.
+		if sv.CreatedAt == "" {
+			return fmt.Errorf("known created_at_state requires a timestamp")
+		}
+	case "":
+		if sv.CreatedAt == "" {
+			sv.CreatedAt = time.Now().UTC().Format(time.RFC3339)
+		}
+	default:
+		return fmt.Errorf("unsupported created_at_state %q", sv.CreatedAtState)
 	}
 
 	fields := map[string]interface{}{
@@ -118,6 +136,9 @@ func storeVec(ctx context.Context, rdb *redis.Client, tenantID string, sv stored
 		// it is groundwork, not an active guard. A real guard has to compare
 		// the stored value against the query's model on the read path.
 		fields["embedding_model"] = sv.Model
+	}
+	if sv.CreatedAtState != "" {
+		fields["created_at_state"] = sv.CreatedAtState
 	}
 	if sv.Text != "" {
 		fields["text"] = sv.Text
@@ -285,13 +306,14 @@ func searchVecs(ctx context.Context, rdb *redis.Client, tenantID, agentID string
 		}
 
 		results = append(results, searchResult{
-			ID:        id,
-			Score:     score,
-			AgentID:   data["agent_id"],
-			Tags:      vecTags,
-			Metadata:  meta,
-			Text:      data["text"],
-			CreatedAt: data["created_at"],
+			ID:             id,
+			Score:          score,
+			AgentID:        data["agent_id"],
+			Tags:           vecTags,
+			Metadata:       meta,
+			Text:           data["text"],
+			CreatedAt:      data["created_at"],
+			CreatedAtState: data["created_at_state"],
 		})
 	}
 

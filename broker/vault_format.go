@@ -28,7 +28,8 @@ import (
 //	id: <scalar>
 //	tenant: <scalar>
 //	agent_id: <scalar>
-//	created_at: <timestamp>
+//	created_at: <timestamp>          (empty when the original time is unknown)
+//	created_at_state: unknown        (only when the original time is unknown)
 //	updated_at: <timestamp>          (version 2)
 //	namespace: <scalar>              (version 2)
 //	revision: <integer>              (version 2)
@@ -49,8 +50,11 @@ import (
 // plus, in version 2, one manifest.json listing every record in the archive.
 //
 // Version 2 only adds to version 1. A version-1 reader skips frontmatter keys
-// it does not know and ignores non-Markdown entries, so an archive written here
-// still imports into an older broker; a version-1 archive imports here.
+// it does not know and ignores non-Markdown entries, so a known-time archive
+// written here still imports into an older broker; a version-1 archive imports
+// here. A record using created_at_state: unknown must be restored by a reader
+// that understands the field: an older reader sees an empty created_at and may
+// substitute import time, which is the loss this field exists to prevent.
 // ---------------------------------------------------------------------------
 
 const (
@@ -70,17 +74,18 @@ const (
 
 // vaultMarkdownDoc is one record as it is written to the archive.
 type vaultMarkdownDoc struct {
-	ID         string
-	Tenant     string
-	AgentID    string
-	CreatedAt  string
-	UpdatedAt  string
-	Namespace  string
-	Revision   string
-	RecordKind string
-	Tags       []string
-	Text       string
-	MetaJSON   []byte
+	ID             string
+	Tenant         string
+	AgentID        string
+	CreatedAt      string
+	CreatedAtState string // "unknown" preserves an unknown original time
+	UpdatedAt      string
+	Namespace      string
+	Revision       string
+	RecordKind     string
+	Tags           []string
+	Text           string
+	MetaJSON       []byte
 
 	// Embedding is the stored vector as a JSON array. It is written only for a
 	// record with no text: every other record is re-embedded from its body on
@@ -98,6 +103,9 @@ func (d vaultMarkdownDoc) render() string {
 	b.WriteString("tenant: " + yamlScalar(d.Tenant) + "\n")
 	b.WriteString("agent_id: " + yamlScalar(d.AgentID) + "\n")
 	b.WriteString("created_at: " + yamlTimestamp(d.CreatedAt) + "\n")
+	if d.CreatedAtState != "" {
+		b.WriteString("created_at_state: " + yamlScalar(d.CreatedAtState) + "\n")
+	}
 	if d.UpdatedAt != "" {
 		b.WriteString("updated_at: " + yamlTimestamp(d.UpdatedAt) + "\n")
 	}
@@ -373,29 +381,31 @@ func (n *vaultEntryNames) nameFor(id string) string {
 
 // vaultManifestEntry is one record's row in manifest.json.
 type vaultManifestEntry struct {
-	ID         string `json:"id"`
-	File       string `json:"file"`
-	Status     string `json:"status"` // active | archived, where the record was read from
-	Revision   int64  `json:"revision"`
-	UpdatedAt  string `json:"updated_at,omitempty"`
-	TextBytes  int    `json:"text_bytes"`
-	TextSHA256 string `json:"text_sha256"` // of the record's text
-	FileSHA256 string `json:"file_sha256"` // of the Markdown entry as written
+	ID             string `json:"id"`
+	File           string `json:"file"`
+	Status         string `json:"status"` // active | archived, where the record was read from
+	Revision       int64  `json:"revision"`
+	UpdatedAt      string `json:"updated_at,omitempty"`
+	CreatedAtState string `json:"created_at_state,omitempty"`
+	TextBytes      int    `json:"text_bytes"`
+	TextSHA256     string `json:"text_sha256"` // of the record's text
+	FileSHA256     string `json:"file_sha256"` // of the Markdown entry as written
 }
 
 // vaultManifestHeader is everything in manifest.json except the record rows.
 type vaultManifestHeader struct {
-	Format        string `json:"format"`
-	FormatVersion int    `json:"format_version"`
-	Tenant        string `json:"tenant"`
-	BrokerVersion string `json:"broker_version"`
-	StartedAt     string `json:"started_at"`
-	GeneratedAt   string `json:"generated_at"`
-	Snapshot      bool   `json:"snapshot"`
-	Consistency   string `json:"consistency"`
-	Count         int    `json:"count"`
-	Active        int    `json:"active"`
-	Archived      int    `json:"archived"`
+	Format           string `json:"format"`
+	FormatVersion    int    `json:"format_version"`
+	Tenant           string `json:"tenant"`
+	BrokerVersion    string `json:"broker_version"`
+	StartedAt        string `json:"started_at"`
+	GeneratedAt      string `json:"generated_at"`
+	Snapshot         bool   `json:"snapshot"`
+	Consistency      string `json:"consistency"`
+	Count            int    `json:"count"`
+	Active           int    `json:"active"`
+	Archived         int    `json:"archived"`
+	UnknownCreatedAt int    `json:"unknown_created_at"`
 }
 
 // vaultExportConsistency states, inside the artifact, what the listing does and
@@ -418,6 +428,7 @@ type vaultManifest struct {
 	w                *bufio.Writer
 	started          time.Time
 	active, archived int
+	unknownCreatedAt int
 }
 
 func newVaultManifest() (*vaultManifest, error) {
@@ -446,6 +457,9 @@ func (m *vaultManifest) add(e vaultManifestEntry) error {
 	} else {
 		m.active++
 	}
+	if e.CreatedAtState == "unknown" {
+		m.unknownCreatedAt++
+	}
 	return nil
 }
 
@@ -459,17 +473,18 @@ func (m *vaultManifest) writeTo(zw *zip.Writer, tenantID string) error {
 		return fmt.Errorf("rewind manifest spool: %w", err)
 	}
 	header, err := json.Marshal(vaultManifestHeader{
-		Format:        vaultExportFormat,
-		FormatVersion: vaultExportFormatVersion,
-		Tenant:        tenantID,
-		BrokerVersion: brokerVersion,
-		StartedAt:     m.started.Format(time.RFC3339),
-		GeneratedAt:   time.Now().UTC().Format(time.RFC3339),
-		Snapshot:      false,
-		Consistency:   vaultExportConsistency,
-		Count:         m.active + m.archived,
-		Active:        m.active,
-		Archived:      m.archived,
+		Format:           vaultExportFormat,
+		FormatVersion:    vaultExportFormatVersion,
+		Tenant:           tenantID,
+		BrokerVersion:    brokerVersion,
+		StartedAt:        m.started.Format(time.RFC3339),
+		GeneratedAt:      time.Now().UTC().Format(time.RFC3339),
+		Snapshot:         false,
+		Consistency:      vaultExportConsistency,
+		Count:            m.active + m.archived,
+		Active:           m.active,
+		Archived:         m.archived,
+		UnknownCreatedAt: m.unknownCreatedAt,
 	})
 	if err != nil {
 		return fmt.Errorf("encode manifest header: %w", err)

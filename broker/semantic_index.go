@@ -36,7 +36,7 @@ func semanticMember(tenant, id string) string {
 // Include the write revision but do not rely on it alone: a rolled-back legacy
 // binary can replace source fields without changing the newer revision field.
 func semanticRevision(data map[string]string) string {
-	b, _ := json.Marshal([]string{data["index_revision"], data["revision"], data["embedding"], data["embedding_model"], data["agent_id"], data["tags"], data["text"], data["metadata"], data["created_at"]})
+	b, _ := json.Marshal([]string{data["index_revision"], data["revision"], data["embedding"], data["embedding_model"], data["agent_id"], data["tags"], data["text"], data["metadata"], data["created_at"], data["created_at_state"]})
 	return fmt.Sprintf("%x", sha256.Sum256(b))
 }
 
@@ -140,7 +140,7 @@ func indexSemanticDocument(ctx context.Context, rdb *redis.Client, q *QdrantClie
 		return err
 	}
 	args := []interface{}{id, member, semanticRevision(data)}
-	for _, field := range []string{"index_revision", "revision", "embedding", "embedding_model", "agent_id", "tags", "text", "metadata", "created_at"} {
+	for _, field := range []string{"index_revision", "revision", "embedding", "embedding_model", "agent_id", "tags", "text", "metadata", "created_at", "created_at_state"} {
 		args = append(args, field, data[field])
 	}
 	result, err := acknowledgeSemanticIndex.Run(ctx, rdb, keys, args...).Int()

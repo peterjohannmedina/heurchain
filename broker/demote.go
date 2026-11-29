@@ -127,11 +127,11 @@ func scanActivations(ctx context.Context, rdb *redis.Client, tenantID string, li
 			cmds := make([]*redis.SliceCmd, len(ids))
 			hasEmbedding := make([]*redis.BoolCmd, len(ids))
 			for i, id := range ids {
-				// Only the three fields activation needs — HGetAll would pull
+				// Only the four fields activation needs — HGetAll would pull
 				// the embedding (~9.5 KB each) for every document in the
 				// corpus. HMGet returns positional values, nil when absent.
 				key := vecKey(tenantID, id)
-				cmds[i] = pipe.HMGet(ctx, key, "created_at", "access_count", "namespace")
+				cmds[i] = pipe.HMGet(ctx, key, "created_at", "access_count", "namespace", "created_at_state")
 				hasEmbedding[i] = pipe.HExists(ctx, key, "embedding")
 			}
 			if _, err := pipe.Exec(ctx); err != nil {
@@ -143,6 +143,12 @@ func scanActivations(ctx context.Context, rdb *redis.Client, tenantID string, li
 					continue
 				}
 				vals := cmds[i].Val()
+				if len(vals) < 4 {
+					return h, scanned, fmt.Errorf("active record %s has missing or unreadable fields", id)
+				}
+				if asString(vals[3]) == "unknown" {
+					continue // explicit unknown age is never demoted
+				}
 				createdAt, ok := parseCreatedAt(asString(vals[0]))
 				if !ok || !hasEmbedding[i].Val() {
 					return h, scanned, fmt.Errorf("active record %s has missing or unreadable fields", id)

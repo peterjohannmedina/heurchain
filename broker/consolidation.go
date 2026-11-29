@@ -207,6 +207,9 @@ func consolidateTenant(ctx context.Context, rdb *redis.Client, tenantID string) 
 				continue
 			}
 
+			if data["created_at_state"] == "unknown" {
+				continue // explicit unknown age is never scored or vaulted
+			}
 			createdAtStr := data["created_at"]
 			if createdAtStr == "" {
 				continue
@@ -374,6 +377,9 @@ func promoteSingleDoc(ctx context.Context, rdb *redis.Client, tenantID, docID st
 		return false, 0, fmt.Errorf("document not found")
 	}
 
+	if data["created_at_state"] == "unknown" {
+		return false, 0, fmt.Errorf("unknown created_at is not scorable")
+	}
 	createdAtStr := data["created_at"]
 	if createdAtStr == "" {
 		return false, 0, fmt.Errorf("missing created_at")
