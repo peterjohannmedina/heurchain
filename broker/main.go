@@ -93,16 +93,17 @@ func main() {
 
 	// Request-path pool — sized for concurrent handlers.
 	rdb := redis.NewClient(&redis.Options{
-		Addr:             cfg.Redis.Addr,
-		Password:         cfg.Redis.Password,
-		DB:               cfg.Redis.DB,
-		PoolSize:         50,
-		MinIdleConns:     5,
-		PoolTimeout:      2 * time.Second, // fail fast instead of hanging 30s
-		DialTimeout:      2 * time.Second,
-		ReadTimeout:      3 * time.Second,
-		WriteTimeout:     3 * time.Second,
-		DisableIndentity: true,
+		Addr:                  cfg.Redis.Addr,
+		Password:              cfg.Redis.Password,
+		DB:                    cfg.Redis.DB,
+		PoolSize:              50,
+		MinIdleConns:          5,
+		PoolTimeout:           2 * time.Second, // fail fast instead of hanging 30s
+		DialTimeout:           2 * time.Second,
+		ReadTimeout:           3 * time.Second,
+		WriteTimeout:          3 * time.Second,
+		DisableIndentity:      true,
+		ContextTimeoutEnabled: true, // keep socket I/O within request work budgets
 	})
 	// Background worker pool — separate so workers can't starve HTTP handlers.
 	bgRdb := redis.NewClient(&redis.Options{

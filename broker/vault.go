@@ -1297,8 +1297,10 @@ func (s *Server) handleVaultImport(w http.ResponseWriter, r *http.Request) {
 		if err := storeErr; err != nil {
 			log.Printf("vault import storeVec error tenant=%s id=%s: %v", tenantID, rec.ID, err)
 			if ctx.Err() != nil {
-				// The Redis command may have reached the server before cancellation.
-				unconfirmed++
+				// A canceled write may have reached Redis if it acquired the tenant lock.
+				if !errors.Is(err, errMemoryWriteNotStarted) {
+					unconfirmed++
+				}
 				break
 			}
 			failed++

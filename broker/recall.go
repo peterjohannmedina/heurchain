@@ -3,10 +3,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"log"
-	"sync"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -14,18 +14,43 @@ import (
 // Serialize ordinary stores per tenant within this broker. BM25's aggregate
 // statistics and a document's dense projection both use read/modify/write.
 // This is not a distributed transaction: index failures are reported to callers.
-var recallWriteLocks [256]sync.Mutex
+var recallWriteLocks = func() [256]chan struct{} {
+	var locks [256]chan struct{}
+	for i := range locks {
+		locks[i] = make(chan struct{}, 1)
+	}
+	return locks
+}()
+
+var errMemoryWriteNotStarted = errors.New("memory write canceled before it started")
 
 func lockMemoryTenant(tenant string) func() {
+	unlock, _ := lockMemoryTenantContext(context.Background(), tenant)
+	return unlock
+}
+
+func lockMemoryTenantContext(ctx context.Context, tenant string) (func(), error) {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(tenant))
-	lock := &recallWriteLocks[h.Sum32()%uint32(len(recallWriteLocks))]
-	lock.Lock()
-	return lock.Unlock
+	lock := recallWriteLocks[h.Sum32()%uint32(len(recallWriteLocks))]
+	select {
+	case lock <- struct{}{}:
+		unlock := func() { <-lock }
+		if err := ctx.Err(); err != nil {
+			unlock()
+			return nil, err
+		}
+		return unlock, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func (s *Server) storeWithIndexes(ctx context.Context, tenant string, sv storedVector) (storeErr, indexErr error) {
-	unlock := lockMemoryTenant(tenant)
+	unlock, err := lockMemoryTenantContext(ctx, tenant)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errMemoryWriteNotStarted, err), nil
+	}
 	defer unlock()
 	if err := storeVec(ctx, s.rdb, tenant, sv); err != nil {
 		return err, nil

@@ -90,15 +90,26 @@ func TestVaultImportPartialReceiptAndAccounting(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 
+			releaseLock := make(chan struct{})
+			defer close(releaseLock)
 			var calls atomic.Int32
 			embed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if calls.Add(1) == 1 {
 					respondJSON(w, map[string]interface{}{"embedding": []float32{1, 0}})
 					return
 				}
-				if mode == "disconnect" {
-					cancel()
+				if mode == "deadline" {
+					// A store queued behind a concurrent writer must stop when
+					// its work budget expires and still return the receipt.
+					unlock := lockMemoryTenant("t1")
+					go func() {
+						<-releaseLock
+						unlock()
+					}()
+					respondJSON(w, map[string]interface{}{"embedding": []float32{0, 1}})
+					return
 				}
+				cancel()
 				// Consume the small request before awaiting cancellation so the
 				// server can notice the client's connection closing.
 				var payload map[string]interface{}
@@ -125,6 +136,7 @@ func TestVaultImportPartialReceiptAndAccounting(t *testing.T) {
 			req.SetBasicAuth("admin", "fixture-password")
 			resp, err := srv.Client().Do(req)
 			reason := "context deadline exceeded"
+			wantFailed := 0
 			if mode == "deadline" {
 				if err != nil {
 					t.Fatal(err)
@@ -138,7 +150,7 @@ func TestVaultImportPartialReceiptAndAccounting(t *testing.T) {
 					t.Fatal(err)
 				}
 				if resp.StatusCode != http.StatusGatewayTimeout || receipt.Imported != 1 ||
-					receipt.Skipped != 0 || receipt.Failed != 1 || receipt.Interruption != reason {
+					receipt.Skipped != 0 || receipt.Failed != wantFailed || receipt.Interruption != reason {
 					t.Fatalf("status %d receipt %+v", resp.StatusCode, receipt)
 				}
 			} else {
@@ -147,6 +159,7 @@ func TestVaultImportPartialReceiptAndAccounting(t *testing.T) {
 					t.Fatal("expected the client request to be canceled")
 				}
 				reason = "context canceled"
+				wantFailed = 1
 			}
 			select {
 			case <-done:
@@ -161,7 +174,7 @@ func TestVaultImportPartialReceiptAndAccounting(t *testing.T) {
 			if err := f.s.db.QueryRow(`SELECT success, details FROM audit_log WHERE action='vault.import'`).Scan(&success, &details); err != nil {
 				t.Fatal(err)
 			}
-			if success != 0 || !strings.Contains(details, "imported=1 skipped=0 failed=1") || !strings.Contains(details, reason) {
+			if success != 0 || !strings.Contains(details, fmt.Sprintf("imported=1 skipped=0 failed=%d unconfirmed=0", wantFailed)) || !strings.Contains(details, reason) {
 				t.Fatalf("audit success=%d details=%q", success, details)
 			}
 			if err := f.s.db.QueryRow(`SELECT SUM(vectors_stored) FROM usage_events WHERE tenant_id='t1' AND event_type='store'`).Scan(&accounted); err != nil || accounted != 1 {

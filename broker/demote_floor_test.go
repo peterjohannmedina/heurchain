@@ -176,3 +176,27 @@ func TestConcurrentRankCutsPreserveWorkingSetFloor(t *testing.T) {
 		t.Fatalf("active=%d reported moved=%d", active, moved)
 	}
 }
+
+func TestConcurrentDistinctVaultMovesHonorFloor(t *testing.T) {
+	rdb := newTestRedis(t)
+	ctx := context.Background()
+	seedRankCutTenant(t, rdb, 3)
+	var wg sync.WaitGroup
+	moves := make(chan bool, 2)
+	for _, id := range []string{"doc-000", "doc-001"} {
+		wg.Add(1)
+		go func(id string) {
+			defer wg.Done()
+			moved, err := moveActiveToVaultWithFloor(ctx, rdb, "t1", id, 2)
+			if err != nil {
+				t.Errorf("vault move for %s: %v", id, err)
+			}
+			moves <- moved
+		}(id)
+	}
+	wg.Wait()
+	a, b := <-moves, <-moves
+	if active := rdb.SCard(ctx, vecSetKey("t1")).Val(); active != 2 || a == b {
+		t.Fatalf("active=%d moved=(%t,%t)", active, a, b)
+	}
+}
