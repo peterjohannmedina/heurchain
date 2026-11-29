@@ -361,6 +361,9 @@ func (s *Server) handleEmbed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, err := validateAPIKey(r.Context(), s.rdb, s.db, tenantID, apiKey); err != nil {
+		if writeAuthThrottled(w, err) {
+			return
+		}
 		jsonError(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}

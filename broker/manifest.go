@@ -90,6 +90,9 @@ func (s *Server) handleMemoryManifest(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 	if _, err := validateAPIKey(ctx, s.rdb, s.db, tenantID, apiKey); err != nil {
+		if writeAuthThrottled(w, err) {
+			return
+		}
 		jsonError(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}

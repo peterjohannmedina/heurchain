@@ -77,6 +77,11 @@ func storeSessionID(topLevel string, metadata json.RawMessage) string {
 
 var validTag = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 
+// validAuditAction shapes the provenance ?action= filter. Unlike tags it
+// allows '.', because the broker writes dotted audit actions such as
+// memory.update, memory.forget and agent.usage_delete.
+var validAuditAction = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,63}$`)
+
 // resolveNamespace validates the requested ACT-R decay tier and applies the
 // default. An unrecognised namespace is rejected rather than accepted, because
 // decayRate() would silently fall back to the default rate and quietly retier
@@ -193,6 +198,9 @@ func (s *Server) handleStore(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	keyID, err := validateAPIKey(ctx, s.rdb, s.db, tenantID, apiKey)
 	if err != nil {
+		if writeAuthThrottled(w, err) {
+			return
+		}
 		jsonError(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -313,26 +321,40 @@ func (s *Server) handleStore(w http.ResponseWriter, r *http.Request) {
 		// metadata.session_id (the form the broker's agent guide documents).
 		if req.Text != "" {
 			if sid := storeSessionID(req.SessionID, req.Metadata); sid != "" {
-				if err := appendMemoryContext(ctx, s.rdb, tenantID, sid, req.ID); err != nil {
-					// Non-fatal: the memory is stored and indexed. Losing the
-					// context-list entry degrades session resume, it does not
-					// corrupt or lose the memory itself.
-					log.Printf("session context append error tenant=%s session=%s: %v", tenantID, sid, err)
+				// An unchanged replay (a client retry after a lost
+				// acknowledgement or a 202) leaves an existing entry alone
+				// instead of moving it to the front.
+				linked := false
+				if !sv.Receipt.Changed {
+					linked, _ = memoryContextLinked(ctx, s.rdb, tenantID, sid, req.ID)
+				}
+				if !linked {
+					if err := appendMemoryContext(ctx, s.rdb, tenantID, sid, req.ID); err != nil {
+						// Non-fatal: the memory is stored and indexed. Losing the
+						// context-list entry degrades session resume, it does not
+						// corrupt or lose the memory itself.
+						log.Printf("session context append error tenant=%s session=%s: %v", tenantID, sid, err)
+					}
 				}
 			}
 		}
 
 	}
 
-	if _, err := s.db.ExecContext(ctx,
-		`INSERT INTO usage_events (tenant_id, event_type, vectors_stored, agent_id) VALUES (?, 'store', 1, ?)`,
-		tenantID, nullableString(req.AgentID)); err != nil {
-		log.Printf("usage_events write failed tenant=%s: %v", tenantID, err)
-	}
-	if _, err := s.db.ExecContext(ctx,
-		`INSERT INTO audit_log (tenant_id, actor, action, resource, ip_address, user_agent, success, agent_id) VALUES (?, ?, 'store', ?, ?, ?, 1, ?)`,
-		tenantID, fmt.Sprintf("%d", keyID), req.ID, clientIP(r), auditUserAgent(r), nullableString(req.AgentID)); err != nil {
-		log.Printf("audit_log write failed tenant=%s: %v", tenantID, err)
+	// An unchanged replay of an ordinary store was already recorded when the
+	// content was first written; recording it again would bill and audit one
+	// stored memory several times (retry-idempotency audit).
+	if sv.Receipt.Changed {
+		if _, err := s.db.ExecContext(ctx,
+			`INSERT INTO usage_events (tenant_id, event_type, vectors_stored, agent_id) VALUES (?, 'store', 1, ?)`,
+			tenantID, nullableString(req.AgentID)); err != nil {
+			log.Printf("usage_events write failed tenant=%s: %v", tenantID, err)
+		}
+		if _, err := s.db.ExecContext(ctx,
+			`INSERT INTO audit_log (tenant_id, actor, action, resource, ip_address, user_agent, success, agent_id) VALUES (?, ?, 'store', ?, ?, ?, 1, ?)`,
+			tenantID, fmt.Sprintf("%d", keyID), req.ID, clientIP(r), auditUserAgent(r), nullableString(req.AgentID)); err != nil {
+			log.Printf("audit_log write failed tenant=%s: %v", tenantID, err)
+		}
 	}
 
 	resp := map[string]interface{}{
@@ -378,6 +400,9 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	keyID, err := validateAPIKey(ctx, s.rdb, s.db, tenantID, apiKey)
 	if err != nil {
+		if writeAuthThrottled(w, err) {
+			return
+		}
 		jsonError(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -571,6 +596,9 @@ func (s *Server) handleVectorHistory(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 	if _, err := validateAPIKey(ctx, s.rdb, s.db, tenantID, apiKey); err != nil {
+		if writeAuthThrottled(w, err) {
+			return
+		}
 		jsonError(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -642,6 +670,9 @@ func (s *Server) handleMemoryProvenance(w http.ResponseWriter, r *http.Request) 
 
 	ctx := r.Context()
 	if _, err := validateAPIKey(ctx, s.rdb, s.db, tenantID, apiKey); err != nil {
+		if writeAuthThrottled(w, err) {
+			return
+		}
 		jsonError(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -662,7 +693,7 @@ func (s *Server) handleMemoryProvenance(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	action := r.URL.Query().Get("action")
-	if action != "" && !validTag.MatchString(action) {
+	if action != "" && !validAuditAction.MatchString(action) {
 		jsonError(w, "invalid action", http.StatusBadRequest)
 		return
 	}
@@ -821,13 +852,14 @@ func (s *Server) logRequest(next http.HandlerFunc) http.HandlerFunc {
 		tenantID := r.Header.Get(s.config.Auth.TenantHeader)
 		start := time.Now()
 
-		// Log at request START so hangs are visible in journald before Caddy times out.
+		// Log at request START so hangs are visible in journald before a reverse proxy times out.
 		log.Printf(`{"event":"req.start","req_id":%q,"method":%q,"path":%q,"tenant":%q,"remote":%q}`,
 			reqID, r.Method, r.URL.Path, tenantID, r.RemoteAddr)
 
 		sr := &statusRecorder{ResponseWriter: w}
 		defer func() {
-			if rec := recover(); rec != nil {
+			rec := recover()
+			if rec != nil && rec != http.ErrAbortHandler {
 				log.Printf(`{"event":"req.panic","req_id":%q,"path":%q,"panic":"%v","stack":%q}`,
 					reqID, r.URL.Path, rec, string(debug.Stack()))
 				if sr.status == 0 {
@@ -836,6 +868,9 @@ func (s *Server) logRequest(next http.HandlerFunc) http.HandlerFunc {
 			}
 			log.Printf(`{"event":"req.end","req_id":%q,"method":%q,"path":%q,"tenant":%q,"status":%d,"bytes":%d,"dur_ms":%d}`,
 				reqID, r.Method, r.URL.Path, tenantID, sr.status, sr.bytes, time.Since(start).Milliseconds())
+			if rec == http.ErrAbortHandler {
+				panic(http.ErrAbortHandler)
+			}
 		}()
 		next(sr, r)
 	}

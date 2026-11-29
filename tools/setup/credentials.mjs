@@ -10,7 +10,7 @@ import {join,dirname} from 'node:path';
 import os from 'node:os';
 
 export const VARIABLE=/^HEURCHAIN_LOCAL_[A-Z0-9]{2,24}_KEY$/;
-// Keys minted by POST /admin/tenants on the 0.6.1-oss.1 broker.
+// Keys minted by POST /admin/tenants on the self-hosted broker.
 export const KEY=/^hc_[0-9a-f]{32}$/;
 export const variableFor=client=>'HEURCHAIN_LOCAL_'+client.toUpperCase()+'_KEY';
 

@@ -28,6 +28,9 @@ func (s *Server) memoryRequest(w http.ResponseWriter, r *http.Request, body inte
 	}
 	key, err := validateAPIKey(r.Context(), s.rdb, s.db, tenant, r.Header.Get(s.config.Auth.APIKeyHeader))
 	if err != nil {
+		if writeAuthThrottled(w, err) {
+			return "", 0, false
+		}
 		jsonError(w, "unauthorized", 401)
 		return "", 0, false
 	}

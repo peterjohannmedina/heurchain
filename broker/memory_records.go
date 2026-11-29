@@ -101,6 +101,7 @@ if same and redis.call('EXISTS', KEYS[1]) == 1 then
 end
 if #old > 0 then
   previous.embedding = nil
+  if previous.access_count then incoming.access_count = previous.access_count end
   previous.access_count = nil
   previous.revision = tostring(revision)
   redis.call('LPUSH', KEYS[4], cjson.encode(previous))

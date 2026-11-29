@@ -22,7 +22,7 @@ import {homedir} from 'node:os';
 import {join} from 'node:path';
 import {createInterface} from 'node:readline';
 
-export const BRIDGE_VERSION = '1.0.0-oss.1';
+export const BRIDGE_VERSION = '1.0.0-oss.2';
 const VARIABLE = /^HEURCHAIN_LOCAL_[A-Z0-9]{2,24}_KEY$/;
 
 export function storedKey(variable, {env = process.env, platform = process.platform, home = homedir(), run = spawnSync} = {}) {
@@ -40,7 +40,7 @@ export function storedKey(variable, {env = process.env, platform = process.platf
   } catch { return ''; }
 }
 
-// Headers for the Claude Code headersHelper. The 0.6.1-oss.1 broker
+// Headers for the Claude Code headersHelper. The broker
 // authenticates with X-HeurChain-API-Key plus X-HeurChain-Tenant. Without a
 // stored key only the tenant header is sent, so the broker answers a plain 401.
 export function headersFor(state, key) {
@@ -70,13 +70,15 @@ export async function forward(line, {state, key, fetchImpl = globalThis.fetch, p
     'X-HeurChain-API-Key': key, 'X-HeurChain-Tenant': state.tenant_id,
   };
   if (protocolVersion) headers['MCP-Protocol-Version'] = protocolVersion;
-  let response;
+  // The timeout also covers the body read, and a connection can reset after
+  // the headers arrive, so a failed body read is answered like a failed fetch.
+  let response, text;
   try {
     response = await fetchImpl(state.endpoint, {method: 'POST', headers, body: JSON.stringify(message), signal: AbortSignal.timeout(60000)});
+    text = await response.text();
   } catch (error) {
     return errorFor(message, 'HeurChain broker is unreachable: ' + String(error && error.message).slice(0, 120));
   }
-  const text = await response.text();
   if (!response.ok) return errorFor(message, 'HeurChain broker answered HTTP ' + response.status + (response.status === 401 ? ': the key was revoked or is not set' : ''));
   try { return parseReply(text, response.headers.get('content-type')); }
   catch { return errorFor(message, 'Unreadable reply from the HeurChain broker'); }
@@ -105,6 +107,10 @@ async function main() {
         if (typeof negotiated === 'string') protocolVersion = negotiated;
         process.stdout.write(JSON.stringify(reply) + '\n');
       }
+    }).catch(error => {
+      // One failed request must not reject the chain: later requests would be
+      // skipped and the unhandled rejection would end the bridge process.
+      process.stderr.write('heurchain-mcp-bridge: ' + String(error && error.message).slice(0, 200) + '\n');
     });
   });
   lines.on('close', () => { queue.then(() => process.exit(0)); });

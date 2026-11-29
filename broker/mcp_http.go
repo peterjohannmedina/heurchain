@@ -33,10 +33,15 @@ func (s *Server) handleMCPHTTP(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, "missing credentials", http.StatusUnauthorized)
 		return
 	}
-	if _, err := validateAPIKey(r.Context(), s.rdb, s.db, sess.tenantID, sess.apiKey); err != nil {
+	keyID, err := validateAPIKey(r.Context(), s.rdb, s.db, sess.tenantID, sess.apiKey)
+	if err != nil {
+		if writeAuthThrottled(w, err) {
+			return
+		}
 		jsonError(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+	sess.readOnly = s.keyReadOnly(r.Context(), sess.tenantID, keyID)
 	var status string
 	if s.db.QueryRowContext(r.Context(), `SELECT status FROM tenants WHERE id=?`, sess.tenantID).Scan(&status) != nil || status != "active" {
 		jsonError(w, "tenant suspended or cancelled", http.StatusForbidden)

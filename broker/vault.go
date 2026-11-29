@@ -142,7 +142,11 @@ func (s *Server) handleVaultFlush(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		log.Printf("vault flush error tenant=%s: %v", req.TenantID, err)
-		jsonError(w, "flush failed: "+err.Error(), http.StatusInternalServerError)
+		status := http.StatusInternalServerError
+		if errors.Is(err, errRankSweepSkipped) {
+			status = http.StatusServiceUnavailable // transient; retry the flush
+		}
+		jsonError(w, "flush failed: "+err.Error(), status)
 		return
 	}
 
@@ -191,162 +195,246 @@ func (s *Server) handleVaultExport(w http.ResponseWriter, r *http.Request) {
 	}
 	s.auditAction(r, tenantID, actor, "vault.export", "", true, adminAuditDetail(actor))
 
-	ctx := r.Context()
+	// net/http applies its absolute WriteTimeout to the entire response. A
+	// progressing export can exceed the ordinary API budget. Bound both
+	// socket writes and Redis work to the export window after authorization.
+	deadline := time.Now().Add(s.config.vaultExportWindow())
+	controller := http.NewResponseController(w)
+	err := controller.SetWriteDeadline(deadline)
+	if err != nil && !errors.Is(err, http.ErrNotSupported) {
+		jsonError(w, "could not start vault export", http.StatusInternalServerError)
+		return
+	}
+	ctx, cancel := context.WithDeadline(r.Context(), deadline)
+	defer cancel()
 
 	filename := fmt.Sprintf("%s-vault-%d.zip", tenantID, time.Now().Unix())
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	w.Header().Set("Cache-Control", "private, no-store")
 
-	// Stream the zip directly to the response writer — never buffer the full
-	// archive in memory.
-	zw := zip.NewWriter(w)
-	defer func() {
-		if err := zw.Close(); err != nil {
-			log.Printf("vault export zip close error tenant=%s: %v", tenantID, err)
-		}
-	}()
-
-	// Two item locations:
-	//   tenant:<id>:vault:<docID>  — items promoted by the consolidation worker
-	//   tenant:<id>:vec:<docID>    — items still in hot working memory (not flushed)
-	// SCAN both and write each zip entry as we go, NEVER materialising the full
-	// keyspace in memory — at the 2M-vector ceiling a docID map alone OOMs under
-	// LimitRSS=1G. Promotion deletes the vec key (see consolidateTenant), so a
-	// docID lives in exactly one location in steady state; to preserve the
-	// "prefer vault" dedup against the transient promotion race, the vec pass
-	// skips any docID whose vault hash still exists (an O(1) EXISTS check rather
-	// than an O(keyspace) seen-set).
-	vaultPrefix := fmt.Sprintf("tenant:%s:vault:", tenantID)
-	vecPrefix := fmt.Sprintf("tenant:%s:vec:", tenantID)
-
-	// writeEntry renders one Redis hash as an <id>.md zip entry. Best-effort:
-	// per-entry errors are logged and skipped, matching the original handler.
-	writeEntry := func(id, sourceKey string) {
-		// The tenant was told this memory was deleted; never export residue.
-		// Fails closed on Redis errors.
-		if forgotten, err := memoryForgotten(ctx, s.rdb, tenantID, id); err != nil || forgotten {
-			return
-		}
-		data, err := s.rdb.HGetAll(ctx, sourceKey).Result()
-		if err != nil || len(data) == 0 {
-			return
-		}
-
-		// Parse metadata so we can pretty-print it and extract the text field.
-		rawMeta := data["metadata"]
-		var metaMap map[string]interface{}
-		_ = json.Unmarshal([]byte(rawMeta), &metaMap)
-
-		// Resolve the body text from whichever field the writer used. Reading
-		// only metadata.text here is what shipped every natively-stored memory
-		// as an empty Markdown body.
-		textContent := vaultRecordText(data, metaMap)
-
-		agentID := data["agent_id"]
-		if agentID == "" {
-			agentID = "unspecified"
-		}
-
-		createdAt := data["created_at"]
-		tags := parseTags(data["tags"])
-
-		prettyMeta, err := json.MarshalIndent(metaMap, "", "  ")
-		if err != nil {
-			prettyMeta = []byte("{}")
-		}
-
-		mdContent := buildMarkdown(id, tenantID, agentID, createdAt, tags, textContent, prettyMeta)
-
-		fw, err := zw.Create(id + ".md")
-		if err != nil {
-			log.Printf("vault export create entry error tenant=%s id=%s: %v", tenantID, id, err)
-			return
-		}
-		if _, err := fw.Write([]byte(mdContent)); err != nil {
-			log.Printf("vault export write error tenant=%s id=%s: %v", tenantID, id, err)
+	// Send the headers before the first Redis scan so a sparse keyspace
+	// cannot consume the reverse proxy's response-header timeout.
+	if err == nil {
+		w.WriteHeader(http.StatusOK)
+		if err := controller.Flush(); err != nil {
+			panic(http.ErrAbortHandler)
 		}
 	}
-
-	// Pass 1: vault keys (authoritative). Stream one page at a time.
-	// seen guards against SCAN returning one key twice, which would emit the
-	// same <id>.md entry twice and make the archive ambiguous to restore.
-	seen := seenIDs{}
-	var cursor uint64
-	for {
-		if err := ctx.Err(); err != nil {
-			return
-		}
-		keys, next, err := s.rdb.Scan(ctx, cursor, vaultPrefix+"*", 200).Result()
-		if err != nil {
-			log.Printf("vault export scan vault error tenant=%s: %v", tenantID, err)
-			return // headers already sent; partial zip is better than nothing
-		}
-		for _, k := range keys {
-			if err := ctx.Err(); err != nil {
-				return
-			}
-			id := k[len(vaultPrefix):]
-			if !seen.add(id) {
-				continue
-			}
-			writeEntry(id, k)
-		}
-		if next == 0 {
-			break
-		}
-		cursor = next
-	}
-
-	// Pass 2: hot working-memory keys not yet promoted. Skip any docID whose
-	// vault hash exists so a doc mid-promotion is never emitted twice. Pass 2
-	// shares pass 1's seen set: the prefixes are disjoint, so membership can
-	// only come from a repeated key within this pass.
-	cursor = 0
-	for {
-		if err := ctx.Err(); err != nil {
-			return
-		}
-		keys, next, err := s.rdb.Scan(ctx, cursor, vecPrefix+"*", 200).Result()
-		if err != nil {
-			log.Printf("vault export scan vec error tenant=%s: %v", tenantID, err)
-			return
-		}
-		for _, k := range keys {
-			if err := ctx.Err(); err != nil {
-				return
-			}
-			docID := k[len(vecPrefix):]
-			if exists, _ := s.rdb.Exists(ctx, vaultPrefix+docID).Result(); exists > 0 {
-				continue // already exported in pass 1
-			}
-			if !seen.add(docID) {
-				continue // SCAN repeated this key within pass 2
-			}
-			writeEntry(docID, k)
-		}
-		if next == 0 {
-			break
-		}
-		cursor = next
+	if err := s.streamVaultZIP(ctx, w, tenantID); err != nil {
+		log.Printf("vault export interrupted: request=%q error=%v", w.Header().Get("X-Request-ID"), err)
+		// A response that already started cannot change status. Abort its
+		// HTTP stream so clients also see a transport error.
+		panic(http.ErrAbortHandler)
 	}
 }
 
-// buildMarkdown renders the frontmatter + body for a single exported vector.
-// tags is rendered as a YAML flow-style array; omitted when empty.
-func buildMarkdown(id, tenantID, agentID, createdAt string, tags []string, text string, metaJSON []byte) string {
-	tagLine := ""
-	if len(tags) > 0 {
-		tagLine = "tags: ["
-		for i, t := range tags {
-			if i > 0 {
-				tagLine += ", "
-			}
-			tagLine += t
-		}
-		tagLine += "]\n"
+func (s *Server) streamVaultZIP(ctx context.Context, out io.Writer, tenantID string) error {
+	archive := zip.NewWriter(out)
+	manifest, err := newVaultManifest()
+	if err != nil {
+		return err
 	}
-	return fmt.Sprintf("---\nid: %s\ntenant: %s\nagent_id: %s\ncreated_at: %s\n%s---\n\n%s\n\n## Metadata\n\n```json\n%s\n```\n",
-		id, tenantID, agentID, createdAt, tagLine, text, string(metaJSON))
+	defer manifest.discard()
+
+	seen := seenIDs{}
+	names := vaultEntryNames{}
+	vaultPrefix, activePrefix := memoryVaultKey(tenantID, ""), vecKey(tenantID, "")
+
+	// Three listing passes: archived, active, archived again.
+	//
+	// A record lives under exactly one of the two prefixes and a sweep moves it
+	// from active to archived. With two passes, a record demoted after the
+	// archived keys were listed and before the active scan reached it was under
+	// neither listing, and the export left it out of a ZIP that still closed
+	// cleanly with HTTP 200 (an export audit found this). Listing the archived
+	// keys once more afterwards picks those records up; seen keeps a record
+	// that was already written from being written twice.
+	//
+	// The tenant write lock would give a true snapshot, but the export runs at
+	// the pace of the client's download, and holding that lock for it would
+	// stall every store, forget and sweep for the tenant behind a slow reader.
+	// What remains uncovered is a record that moves in both directions during
+	// one export; manifest.json says so (vaultExportConsistency).
+	for _, prefix := range []string{vaultPrefix, activePrefix, vaultPrefix} {
+		var cursor uint64
+		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			keys, next, err := s.rdb.Scan(ctx, cursor, prefix+"*", 200).Result()
+			if err != nil {
+				return err
+			}
+			for _, key := range keys {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				id := strings.TrimPrefix(key, prefix)
+				if !seen.add(id) {
+					continue
+				}
+				data, status, err := s.exportFields(ctx, tenantID, id)
+				if err != nil {
+					return err
+				}
+				if data == nil {
+					continue
+				}
+				entry, err := writeVaultEntry(archive, tenantID, id, names.nameFor(id), status, data)
+				if err != nil {
+					return err
+				}
+				if err := manifest.add(entry); err != nil {
+					return err
+				}
+			}
+			if next == 0 {
+				break
+			}
+			cursor = next
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// The manifest is the last entry, written only after a complete scan, and
+	// closing writes the central directory. An interrupted export therefore
+	// has neither, and cannot be mistaken for a finished one.
+	if err := manifest.writeTo(archive, tenantID); err != nil {
+		return err
+	}
+	return archive.Close()
+}
+
+// vaultExportFieldNames are the hash fields the export reads for every record,
+// in the order vaultExportFields returns them.
+var vaultExportFieldNames = []string{
+	"metadata", "text", "agent_id", "created_at", "tags",
+	"namespace", "revision", "record_kind", "updated_at", "embedding_model",
+}
+
+// Atomically resolve the current location of each observed ID. A promotion
+// between SCAN and this read must not lose the record. Fetch only Markdown
+// fields, and check the tombstone in the same snapshot.
+//
+// The reply is the tier the record was read from, then one entry per field
+// above, then the embedding -- but only for a record whose text field is
+// empty. The embedding is ~10 KB per record and every record with text is
+// re-embedded from that text on import, so it is transferred only where it is
+// the sole thing a restore could rebuild the record from. Absent values are
+// sent as empty strings: a Lua table stops at its first nil, so a missing
+// field must not be left as one.
+var vaultExportFields = redis.NewScript(`
+if redis.call('EXISTS', KEYS[3]) == 1 then return {} end
+local key, status = KEYS[1], 'archived'
+if redis.call('EXISTS', key) == 0 then key = KEYS[2]; status = 'active' end
+if redis.call('EXISTS', key) == 0 then return {} end
+local values = redis.call('HMGET', key, unpack(ARGV))
+local out = {status}
+for i = 1, #ARGV do out[i + 1] = values[i] or '' end
+local embedding = ''
+if out[3] == '' then embedding = redis.call('HGET', key, 'embedding') or '' end
+out[#ARGV + 2] = embedding
+return out`)
+
+func (s *Server) exportFields(ctx context.Context, tenantID, id string) (map[string]string, string, error) {
+	keys := []string{memoryVaultKey(tenantID, id), vecKey(tenantID, id), memoryTombstoneKey(tenantID, id)}
+	args := make([]interface{}, len(vaultExportFieldNames))
+	for i, field := range vaultExportFieldNames {
+		args[i] = field
+	}
+	values, err := vaultExportFields.Run(ctx, s.rdb, keys, args...).Slice()
+	if err != nil || len(values) == 0 {
+		return nil, "", err
+	}
+	if len(values) != len(vaultExportFieldNames)+2 {
+		return nil, "", fmt.Errorf("export read returned %d values for %s", len(values), id)
+	}
+	status, _ := values[0].(string)
+	data := make(map[string]string, len(values))
+	for i, field := range vaultExportFieldNames {
+		if value, ok := values[i+1].(string); ok && value != "" {
+			data[field] = value
+		}
+	}
+	if value, ok := values[len(values)-1].(string); ok && value != "" {
+		data["embedding"] = value
+	}
+	return data, status, nil
+}
+
+// writeVaultEntry writes one record's Markdown file under name and returns its
+// manifest row.
+func writeVaultEntry(zw *zip.Writer, tenantID, id, name, status string, data map[string]string) (vaultManifestEntry, error) {
+	// Parse metadata so we can pretty-print it and extract the text field.
+	// Numbers are kept as written: decoding into float64 rounded any integer
+	// above 2^53, so 9007199254740993 left the broker as 9007199254740992.
+	metaMap, _ := decodeMetadataObject(data["metadata"])
+
+	// Resolve the body text from whichever field the writer used. Reading
+	// only metadata.text here is what shipped every natively-stored memory
+	// as an empty Markdown body.
+	textContent := vaultRecordText(data, metaMap)
+
+	agentID := data["agent_id"]
+	if agentID == "" {
+		agentID = "unspecified"
+	}
+
+	prettyMeta, err := json.MarshalIndent(metaMap, "", "  ")
+	if err != nil {
+		prettyMeta = []byte("{}")
+	}
+
+	doc := vaultMarkdownDoc{
+		ID:         id,
+		Tenant:     tenantID,
+		AgentID:    agentID,
+		CreatedAt:  data["created_at"],
+		UpdatedAt:  data["updated_at"],
+		Namespace:  data["namespace"],
+		Revision:   data["revision"],
+		RecordKind: data["record_kind"],
+		Tags:       parseTags(data["tags"]),
+		Text:       textContent,
+		MetaJSON:   prettyMeta,
+	}
+	if textContent == "" {
+		// Re-encode rather than paste the stored field: it goes into the
+		// frontmatter as a YAML flow sequence, so it must be a flat number
+		// array and nothing else.
+		var embedding []float32
+		if json.Unmarshal([]byte(data["embedding"]), &embedding) == nil && validateGeneratedEmbedding(embedding) == nil {
+			if raw, err := json.Marshal(embedding); err == nil {
+				doc.Embedding = string(raw)
+				doc.EmbeddingModel = data["embedding_model"]
+			}
+		}
+	}
+	mdContent := doc.render()
+
+	revision, _ := strconv.ParseInt(data["revision"], 10, 64)
+	if revision < 1 {
+		revision = 1 // records written before revisions existed, as /memory/get reports them
+	}
+	entry := vaultManifestEntry{
+		ID:         id,
+		File:       name,
+		Status:     status,
+		Revision:   revision,
+		UpdatedAt:  data["updated_at"],
+		TextBytes:  len(textContent),
+		TextSHA256: sha256Hex(textContent),
+		FileSHA256: sha256Hex(mdContent),
+	}
+
+	fw, err := zw.Create(name)
+	if err != nil {
+		return entry, err
+	}
+	_, err = io.WriteString(fw, mdContent)
+	return entry, err
 }
 
 // vaultRecordText resolves the body text of a stored record, which lives in one
@@ -928,16 +1016,29 @@ func (s *Server) handleVaultImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Admin basic auth: import is restore tooling.
+	// Import is restore tooling and stays admin-only on the self-hosted
+	// edition, matching the existing public contract.
 	if !s.checkAdminAuth(r) {
 		w.Header().Set("WWW-Authenticate", `Basic realm="heurchain-admin"`)
 		jsonError(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 	setCORSHeaders(w)
-	auditActor := "admin"
 
-	ctx := r.Context()
+	// Like export, a restore outlives the ordinary API budget: the server's
+	// absolute ReadTimeout covers the whole upload and its WriteTimeout runs
+	// through the sequential re-embed loop. Extend both, and bound the work,
+	// to the vault window once the caller is authorized.
+	deadline := time.Now().Add(s.config.vaultExportWindow())
+	controller := http.NewResponseController(w)
+	for _, set := range []func(time.Time) error{controller.SetReadDeadline, controller.SetWriteDeadline} {
+		if err := set(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			jsonError(w, "could not start vault import", http.StatusInternalServerError)
+			return
+		}
+	}
+	ctx, cancel := context.WithDeadline(r.Context(), deadline)
+	defer cancel()
 
 	// Stream the upload to a temp file so we never buffer the whole archive in
 	// memory; zip.NewReader needs random access (io.ReaderAt + size).
@@ -982,9 +1083,10 @@ func (s *Server) handleVaultImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.auditAction(r, tenantID, auditActor, "vault.import", "", true, "admin basic auth")
+	s.auditAction(r, tenantID, "admin", "vault.import", "", true, "admin basic auth")
 
 	var imported, skipped, failed int
+	limitReached := false
 	for _, f := range zr.File {
 		if err := ctx.Err(); err != nil {
 			return
@@ -1022,18 +1124,38 @@ func (s *Server) handleVaultImport(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		// Embeddings are not part of the export format — re-embed the body text
-		// so the restored record is vector-searchable. Records without text
-		// cannot be embedded; skip them rather than store a dead vector.
-		if rec.Text == "" {
-			skipped++
-			continue
-		}
-		emb, model, eerr := s.embedTextWithModel(ctx, rec.Text)
-		if eerr != nil {
-			log.Printf("vault import embed error tenant=%s id=%s: %v", tenantID, rec.ID, eerr)
+		// The decay tier is validated before any model compute is spent, and
+		// by the same rule /store applies: an unknown namespace is refused, not
+		// quietly mapped to the default rate. The record counts as failed so
+		// the summary shows it, for the reason given for tags below.
+		namespace, nerr := resolveNamespace(rec.Namespace)
+		if nerr != nil {
+			log.Printf("vault import invalid namespace tenant=%s id=%s: %v", tenantID, rec.ID, nerr)
 			failed++
 			continue
+		}
+
+		// A record with text is re-embedded from that text, so the restored
+		// vector always matches the body and this deployment's model. A record
+		// with no text was stored as a bare vector; the archive carries that
+		// vector and it is restored as it was. With neither there is nothing to
+		// index, and the record is skipped rather than stored as a dead vector.
+		var emb []float32
+		var model string
+		if rec.Text == "" {
+			if validateGeneratedEmbedding(rec.Embedding) != nil {
+				skipped++
+				continue
+			}
+			emb, model = rec.Embedding, rec.EmbeddingModel
+		} else {
+			var eerr error
+			emb, model, eerr = s.embedTextWithModel(ctx, rec.Text)
+			if eerr != nil {
+				log.Printf("vault import embed error tenant=%s id=%s: %v", tenantID, rec.ID, eerr)
+				failed++
+				continue
+			}
 		}
 
 		agentID := rec.AgentID
@@ -1110,8 +1232,15 @@ func (s *Server) handleVaultImport(w http.ResponseWriter, r *http.Request) {
 			Text:      rec.Text,
 			Embedding: emb,
 			Metadata:  json.RawMessage(metaJSON),
+			Namespace: namespace,
 			CreatedAt: createdAt,
 			Model:     model,
+		}
+		// A checkpoint is immutable once written. Restoring it as an ordinary
+		// record would make it correctable. No other kind is accepted from an
+		// archive.
+		if rec.RecordKind == "checkpoint" {
+			sv.RecordKind = "checkpoint"
 		}
 
 		// Share lifecycle and projection serialization with ordinary writes and
@@ -1130,7 +1259,7 @@ func (s *Server) handleVaultImport(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Record a usage event so the audit trail reflects the import. Imported
-	// records are counted as stores ('import' is not in the usage_events
+	// records are billed as stores ('import' is not in the usage_events
 	// event_type CHECK constraint — using 'store' avoids a schema migration
 	// and a runtime INSERT failure).
 	if _, dbErr := s.db.ExecContext(ctx,
@@ -1139,28 +1268,44 @@ func (s *Server) handleVaultImport(w http.ResponseWriter, r *http.Request) {
 		log.Printf("usage_events write failed tenant=%s: %v", tenantID, dbErr)
 	}
 
-	log.Printf("vault import tenant=%s imported=%d skipped=%d failed=%d",
-		tenantID, imported, skipped, failed)
-	respondJSON(w, map[string]interface{}{
+	log.Printf("vault import tenant=%s imported=%d skipped=%d failed=%d limit_reached=%t",
+		tenantID, imported, skipped, failed, limitReached)
+	resp := map[string]interface{}{
 		"imported": imported,
 		"skipped":  skipped,
 		"failed":   failed,
-	})
+	}
+	if limitReached {
+		// Partial import is reported as success-with-truncation rather than an
+		// error: the records already written are real and the caller needs to
+		// know where it stopped.
+		resp["limit_reached"] = true
+		resp["message"] = "vector limit reached; import stopped early"
+	}
+	respondJSON(w, resp)
 }
 
 // vaultRecord is a single record parsed back out of an export Markdown file.
 type vaultRecord struct {
-	ID        string
-	Tenant    string
-	AgentID   string
-	CreatedAt string
-	Tags      []string
-	Text      string
-	Metadata  map[string]interface{}
+	ID         string
+	Tenant     string
+	AgentID    string
+	CreatedAt  string
+	Namespace  string
+	RecordKind string
+	Tags       []string
+	Text       string
+	Metadata   map[string]interface{}
+
+	// Embedding and EmbeddingModel are present only for a record exported
+	// without text.
+	Embedding      []float32
+	EmbeddingModel string
 }
 
-// parseVaultMarkdown reverses buildMarkdown: it reads one zip entry and extracts
-// the frontmatter fields, body text, and the trailing ```json metadata block.
+// parseVaultMarkdown reverses vaultMarkdownDoc.render: it reads one zip entry
+// and extracts the frontmatter fields, body text, and the trailing ```json
+// metadata block.
 // The reader is closed before returning. Robust to missing optional fields.
 //
 // The read is bounded by maxVaultEntryBytes: the archive-level cap covers the
@@ -1235,39 +1380,42 @@ func parseVaultMarkdown(f *zip.File) (vaultRecord, error) {
 		}
 		key := strings.TrimSpace(line[:idx])
 		val := strings.TrimSpace(line[idx+1:])
+		// revision and updated_at are in the archive for the reader; a restore
+		// starts a new history, so they are not read back.
 		switch key {
 		case "id":
-			rec.ID = val
+			rec.ID = parseFrontmatterScalar(val)
 		case "tenant":
-			rec.Tenant = val
+			rec.Tenant = parseFrontmatterScalar(val)
 		case "agent_id":
-			rec.AgentID = val
+			rec.AgentID = parseFrontmatterScalar(val)
 		case "created_at":
-			rec.CreatedAt = val
+			rec.CreatedAt = parseFrontmatterScalar(val)
+		case "namespace":
+			rec.Namespace = parseFrontmatterScalar(val)
+		case "record_kind":
+			rec.RecordKind = parseFrontmatterScalar(val)
 		case "tags":
 			rec.Tags = parseFrontmatterTags(val)
-		}
-	}
-
-	// Body holds the text followed by a "## Metadata" section with a json block.
-	// Split on the metadata marker; everything before it (trimmed) is the text.
-	metaJSON := ""
-	if mi := strings.Index(body, "\n## Metadata\n"); mi >= 0 {
-		rec.Text = strings.TrimSpace(body[:mi])
-		metaSection := body[mi:]
-		if open := strings.Index(metaSection, "```json\n"); open >= 0 {
-			after := metaSection[open+len("```json\n"):]
-			if fence := strings.Index(after, "\n```"); fence >= 0 {
-				metaJSON = after[:fence]
+		case "embedding_model":
+			rec.EmbeddingModel = parseFrontmatterScalar(val)
+		case "embedding":
+			// A value that is not a flat number array is dropped whole: a
+			// failed decode still leaves the elements it got through, and a
+			// partial vector must not be stored as if it were the record's.
+			// A textless record without a usable vector is then skipped.
+			if err := json.Unmarshal([]byte(val), &rec.Embedding); err != nil {
+				rec.Embedding = nil
 			}
 		}
-	} else {
-		rec.Text = strings.TrimSpace(body)
 	}
 
+	// The text is everything up to the metadata block the exporter generated,
+	// byte for byte; see splitVaultBody for how that block is found.
+	text, metaJSON, _ := splitVaultBody(body)
+	rec.Text = text
 	if metaJSON != "" {
-		var m map[string]interface{}
-		if err := json.Unmarshal([]byte(metaJSON), &m); err == nil {
+		if m, ok := decodeMetadataObject(metaJSON); ok {
 			rec.Metadata = m
 		}
 	}
@@ -1275,8 +1423,6 @@ func parseVaultMarkdown(f *zip.File) (vaultRecord, error) {
 	return rec, nil
 }
 
-// parseFrontmatterTags decodes the YAML flow-style array written by
-// buildMarkdown, e.g. "[a, b, c]". Returns nil for an empty or malformed value.
 // normalizeImportedCreatedAt returns a stored-form created_at for a record
 // being restored, and reports unparseable input through onFallback so the
 // caller can log it with the record id.
@@ -1317,27 +1463,6 @@ func normalizeImportedCreatedAt(raw string, onFallback func(orig, fallback strin
 		onFallback(raw, fallback)
 	}
 	return fallback
-}
-
-func parseFrontmatterTags(val string) []string {
-	val = strings.TrimSpace(val)
-	val = strings.TrimPrefix(val, "[")
-	val = strings.TrimSuffix(val, "]")
-	if strings.TrimSpace(val) == "" {
-		return nil
-	}
-	parts := strings.Split(val, ",")
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		p = strings.TrimSpace(p)
-		if p != "" {
-			out = append(out, p)
-		}
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
 }
 
 // ---------------------------------------------------------------------------

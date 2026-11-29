@@ -294,11 +294,14 @@ configured archive policy and dry-run setting. ` + "`flushed: true`" + ` reports
 
 ### ` + "`GET /vault/export`" + `
 
-A zip archive containing every vector item for this tenant, one Markdown file
-per item (YAML frontmatter: id, tenant, agent_id, created_at, tags; then the
-body text; then the item's metadata as a fenced JSON block). Embeddings are not
-included, so a restore re-embeds each body server-side. Use for backup or
-migration.
+A zip archive containing every stored item for this tenant, one Markdown file
+per item (YAML frontmatter: id, tenant, agent_id, created_at, updated_at,
+namespace, revision, tags; then the body text; then the item's metadata as a
+fenced JSON block), plus ` + "`manifest.json`" + ` with each item's file name, tier,
+revision and SHA-256 digests. Embeddings are not included for items with text, so
+a restore re-embeds each body server-side; an item stored without text carries its
+vector instead. The archive is not a point-in-time snapshot. Use for backup or
+migration. Import accepts both version-1 and version-2 archives.
 
 ### ` + "`POST /admin/vault/rehydrate?tenant_id=...`" + `
 
@@ -308,6 +311,24 @@ returns ` + "`duration_ms`" + `. A newer active record returns ` + "`409 Conflic
 
 Operators can separately opt in to an MCP restore tool for tenant API keys. It is
 unavailable by default; check the server's MCP tool list. The HTTP route remains admin-only.
+
+### ` + "`/v1/spaces`" + ` (MCP: ` + "`heurchain_space_*`" + `, ` + "`heurchain_ticket_*`" + `)
+
+Tenant-private project spaces. A space has explicit membership (reader, writer or
+admin), flat ticket threads with revision-checked transitions, a dropbox of
+standalone memories and an ordered activity feed with opaque cursors. The caller is
+the API key that authenticated the request; attribution never comes from the body.
+Every mutation carries a client ` + "`mutation_id`" + ` and replays the original result for
+the same principal and payload. Non-members and keys from another tenant receive
+404. A key whose ` + "`api_keys.role`" + ` is ` + "`mcp-client-read`" + ` is capped at reader.
+
+### Maintenance mode
+
+When the operator sets ` + "`maintenance_mode: true`" + ` and restarts, background index and
+consolidation workers do not start, mutating routes and MCP tools return 503 with
+` + "`Retry-After`" + `, and ` + "`GET /ready`" + ` reports ` + "`maintenance_mode: true`" + `. Read routes keep
+serving. Admin ` + "`GET /admin/index/outbox`" + ` and ` + "`POST /admin/index/drain`" + ` remain
+available for the window.
 
 ---
 
@@ -582,7 +603,7 @@ var discoveryJSON = discoverySpec{
 		{
 			Path:         "/vault/export",
 			Method:       "GET",
-			Summary:      "Zip archive of every vector item for this tenant, one Markdown file per item (frontmatter + body + metadata block); embeddings excluded, so a restore re-embeds. Use for backup or migration.",
+			Summary:      "Zip archive of every stored item for this tenant, one Markdown file per item plus manifest.json with tiers, revisions and SHA-256 digests; embeddings excluded for items with text, so a restore re-embeds. Use for backup or migration.",
 			AuthRequired: true,
 		},
 		{
@@ -595,6 +616,24 @@ var discoveryJSON = discoverySpec{
 			Path:         "/promote",
 			Method:       "POST",
 			Summary:      "Conditionally archive one active memory below the configured activation threshold. Does not boost retrieval.",
+			AuthRequired: true,
+		},
+		{
+			Path:         "/v1/spaces",
+			Method:       "GET",
+			Summary:      "List the tenant-private Agent Spaces this API key is a member of. POST creates a space (tenant-owner key only); the creator becomes admin.",
+			AuthRequired: true,
+		},
+		{
+			Path:         "/v1/spaces/{space}/tickets",
+			Method:       "GET",
+			Summary:      "List a space's ticket threads. POST opens a ticket with a client mutation_id; replies and revision-checked actions live below the ticket.",
+			AuthRequired: true,
+		},
+		{
+			Path:         "/v1/spaces/{space}/events",
+			Method:       "GET",
+			Summary:      "Ordered ticket and dropbox activity after an opaque space-scoped cursor. Pull-only; no push channel.",
 			AuthRequired: true,
 		},
 		{

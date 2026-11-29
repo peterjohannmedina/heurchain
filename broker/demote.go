@@ -3,6 +3,7 @@ package main
 import (
 	"container/heap"
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -29,6 +30,12 @@ import (
 // global offset that the threshold turns into an on/off switch.
 //
 // ---------------------------------------------------------------------------
+
+// errRankSweepSkipped reports a rank-cut pass that aborted without evaluating
+// the tenant: a Redis error mid-rank, or a vecs set that has drifted from its
+// hashes. The background worker only logs it; /vault/flush-working-memory must
+// not report such a pass as completed.
+var errRankSweepSkipped = errors.New("rank-cut sweep skipped")
 
 // demoteCandidate is one document's activation, carried through ranking.
 type demoteCandidate struct {
@@ -239,6 +246,25 @@ func consolidateTenantRanked(ctx context.Context, rdb *redis.Client, tenantID st
 		return 0, nil // corpus too small for the fraction to select anything
 	}
 
+	// Working-set floor. The fraction is taken from what is still active, so
+	// without a floor each sweep removes the same share of what the previous
+	// one left and an idle tenant drains to a handful of records. Clamp the
+	// cut so the active set never falls below the configured minimum; a
+	// tenant already at or under it is left alone entirely.
+	if floor := consolidationCfg.DemoteMinWorkingSet; floor > 0 {
+		allowed := int(total) - floor
+		if allowed <= 0 {
+			consolidationMetrics.rankFloorHeld.Add(1)
+			return 0, nil
+		}
+		if want > allowed {
+			log.Printf("consolidation: tenant %s demote count %d would leave fewer than %d active; limiting to %d",
+				tenantID, want, floor, allowed)
+			consolidationMetrics.rankFloorHeld.Add(1)
+			want = allowed
+		}
+	}
+
 	h, scanned, err := scanActivations(ctx, rdb, tenantID, want)
 	consolidationMetrics.rankScanned.Add(uint64(scanned))
 	if err != nil {
@@ -247,7 +273,12 @@ func consolidateTenantRanked(ctx context.Context, rdb *redis.Client, tenantID st
 		// Demoting from it would pick "lowest among what we happened to see".
 		log.Printf("consolidation: tenant %s ranking incomplete (%d scanned): %v — skipping sweep",
 			tenantID, scanned, err)
-		return 0, nil
+		if ctx.Err() != nil {
+			// Deadline or cancellation: callers already treat a cut-short
+			// pass by inspecting ctx (the worker as partial, flush as failed).
+			return 0, nil
+		}
+		return 0, fmt.Errorf("%w: ranking incomplete: %v", errRankSweepSkipped, err)
 	}
 	if h.Len() == 0 {
 		return 0, nil
@@ -262,7 +293,10 @@ func consolidateTenantRanked(ctx context.Context, rdb *redis.Client, tenantID st
 	if scanned < want {
 		log.Printf("consolidation: tenant %s scanned %d usable docs but SCARD reported %d (want %d) — skipping sweep; vecs set may be stale",
 			tenantID, scanned, total, want)
-		return 0, nil
+		if ctx.Err() != nil {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("%w: scanned %d usable docs, want %d; vecs set may be stale", errRankSweepSkipped, scanned, want)
 	}
 
 	demoted := 0

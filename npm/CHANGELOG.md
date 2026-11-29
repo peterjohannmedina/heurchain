@@ -1,3 +1,14 @@
+## [3.2.0] - 2026-11-29
+
+### Changed
+- Bundles broker 0.6.9-oss.1: vault export format v2 with `manifest.json`, Agent Space
+  over HTTP/MCP, maintenance mode, MCP initialize instructions, idempotent store
+  replays and the rank-cut working-set floor.
+- Agent setup now supports GitHub Copilot in VS Code, Antigravity and Muse Code in
+  addition to Claude Code and Codex. Copilot and Muse recall hooks are opt-in;
+  Antigravity uses a local stdio bridge and an optional `--memory-rules` block.
+- `AGENT_CONFIG.json` documents the Agent Space tools and the vault archive format.
+
 # Changelog (npm package)
 
 ## [3.1.0] - 2026-11-20

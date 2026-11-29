@@ -10,7 +10,7 @@ import {createHash,randomUUID} from 'node:crypto';
 
 // Hook settings, the skill, the copied runtimes and their secret-free state.
 // MCP entries are written by each client's own `mcp add` command, not here.
-export const SUPPORTED_TARGETS=['settings.json','hooks.json','SKILL.md','heurchain-recall-hook.mjs','heurchain-mcp-bridge.mjs','client.json'];
+export const SUPPORTED_TARGETS=['settings.json','hooks.json','heurchain.json','mcp-config.json','mcp_config.json','GEMINI.md','SKILL.md','heurchain-recall-hook.mjs','heurchain-mcp-bridge.mjs','client.json'];
 const digest=value=>createHash('sha256').update(value).digest('hex');
 
 async function snapshot(file){

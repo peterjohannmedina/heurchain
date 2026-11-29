@@ -87,6 +87,12 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 			code = http.StatusServiceUnavailable
 		}
 	}
+	// State the fence explicitly rather than letting a 200 imply normal
+	// operation. Omitted entirely when the flag is off, so the response is
+	// unchanged by default.
+	if s.maintenanceMode() {
+		result["maintenance_mode"] = true
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(code)
 	respondJSON(w, result)

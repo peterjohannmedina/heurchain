@@ -42,7 +42,7 @@ func TestMemoryCorrectionRetainsVersionsAndRejectsStaleWriter(t *testing.T) {
 	if old["revision"] != float64(1) {
 		t.Fatal(old)
 	}
-	update := map[string]interface{}{"id": "preference", "expected_revision": 1, "text": "prefers coffee", "reason": "customer correction"}
+	update := map[string]interface{}{"id": "preference", "expected_revision": 1, "text": "prefers coffee", "reason": "user correction"}
 	w = lifecycleCall(t, f, f.s.handleMemoryUpdate, update)
 	if w.Code != 200 || lifecycleJSON(t, w)["revision"] != float64(2) {
 		t.Fatalf("%d %s", w.Code, w.Body)

@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -18,6 +19,9 @@ type Config struct {
 		Bind    string `yaml:"bind"`
 		Port    string `yaml:"port"`
 		Timeout int    `yaml:"timeout_seconds"`
+		// VaultExportTimeout bounds a streaming export or restore. Zero selects
+		// the 30-minute default; a negative value is rejected at load time.
+		VaultExportTimeout int `yaml:"vault_export_timeout_seconds"`
 	} `yaml:"server"`
 
 	Redis struct {
@@ -46,6 +50,12 @@ type Config struct {
 	RateLimit struct {
 		DefaultRPM int `yaml:"default_rpm"`
 	} `yaml:"rate_limit"`
+
+	// MaintenanceMode is the operator write fence for an index/maintenance
+	// window. When true the background workers do not start and routes that
+	// mutate memory, index or account state return 503, while /health, /ready
+	// and read routes keep serving. It is read once at boot.
+	MaintenanceMode bool `yaml:"maintenance_mode"`
 
 	Embed struct {
 		Provider             string `yaml:"provider"`
@@ -105,6 +115,12 @@ type Config struct {
 		// against a mis-set DemoteFraction emptying a corpus. Applies only when
 		// DemoteFraction > 0. Default 1000.
 		DemoteFloor int `yaml:"demote_max_per_sweep"`
+
+		// DemoteMinWorkingSet is the floor under the rank cut: a sweep never
+		// takes a tenant's active set below this many records. Applies only
+		// when DemoteFraction > 0. Absent = 100; an explicit 0 disables the
+		// floor and restores the unbounded behaviour.
+		DemoteMinWorkingSet *int `yaml:"demote_min_working_set"`
 	} `yaml:"consolidation"`
 
 	Query struct {
@@ -193,6 +209,9 @@ func loadConfig(path string) (*Config, error) {
 	if cfg.Server.Timeout == 0 {
 		cfg.Server.Timeout = 30
 	}
+	if cfg.Server.VaultExportTimeout < 0 || cfg.Server.VaultExportTimeout > 86400 {
+		return nil, fmt.Errorf("server.vault_export_timeout_seconds must be between 1 and 86400")
+	}
 	if cfg.Redis.Addr == "" {
 		cfg.Redis.Addr = "127.0.0.1:6379"
 	}
@@ -279,6 +298,12 @@ func loadConfig(path string) (*Config, error) {
 	if cfg.Consolidation.DemoteFloor <= 0 {
 		cfg.Consolidation.DemoteFloor = 1000
 	}
+	// Fail safe: an absent or nonsensical floor is the protective default, and
+	// only an explicit 0 turns the floor off.
+	if cfg.Consolidation.DemoteMinWorkingSet == nil || *cfg.Consolidation.DemoteMinWorkingSet < 0 {
+		floor := defaultDemoteMinWorkingSet
+		cfg.Consolidation.DemoteMinWorkingSet = &floor
+	}
 	// Fail safe: absent promote_live, consolidation runs in dry-run and
 	// deletes nothing. Arming a destructive worker must be explicit.
 	if cfg.Consolidation.PromoteLive == nil {
@@ -317,4 +342,13 @@ func unconsumedFeatures(features map[string]bool) map[string]bool {
 		}
 	}
 	return out
+}
+
+// vaultExportWindow resolves the streaming export/restore budget. A zero value
+// selects the same default for YAML and embedded configurations.
+func (cfg *Config) vaultExportWindow() time.Duration {
+	if cfg.Server.VaultExportTimeout == 0 {
+		return 30 * time.Minute
+	}
+	return time.Duration(cfg.Server.VaultExportTimeout) * time.Second
 }

@@ -9,6 +9,56 @@ mainline 0.6.1 broker, and `oss.<n>` counts changes made only in the self-hosted
 `GET /health` reports the version and `"edition": "oss"`. The GitHub release tag for the
 initial self-hosted broker is `v0.6.1`. npm packages use `npm-v*` tags.
 
+## [0.6.9-oss.1] - 2026-11-29
+
+### Added
+- Vault export format version 2: every archive now carries `manifest.json` with each
+  record's file name, tier, revision and SHA-256 digests. Record text round-trips byte
+  for byte, including memories that contain their own headings or code blocks. A memory
+  stored as a bare vector carries that vector; records with text are re-embedded on
+  import. Export and import run under their own configurable window
+  (`server.vault_export_timeout_seconds`, default 30 minutes), and an interrupted export
+  aborts its HTTP stream instead of closing a deceptively valid ZIP.
+- Common Agent Space over HTTP and MCP: tenant-private spaces, membership roles, ticket
+  threads, a memory dropbox, an ordered activity feed, follow/mute preferences and
+  idempotent mutations. Every operation is API-key and membership scoped; no hosted
+  identity provider is involved.
+- MCP `initialize` now returns short standing memory instructions, and
+  `heurchain_vault_export` returns the archive as an embedded `application/zip`
+  resource instead of corrupting it as text.
+- Maintenance mode (`maintenance_mode: true`): background workers do not start,
+  mutating routes and MCP tools return 503, and `GET /ready` reports the fence. Admin
+  endpoints `GET /admin/index/outbox` and `POST /admin/index/drain` remain available.
+- Agent setup supports GitHub Copilot in VS Code, Antigravity and Muse Code alongside
+  Claude Code and Codex. Copilot and Muse have opt-in recall hooks; Antigravity uses a
+  local stdio bridge and an optional marker-delimited memory rule in `GEMINI.md`.
+
+### Changed
+- A store that replays unchanged content adds no usage event, audit row or duplicate
+  session-context entry; a changed store still records all three.
+- Correcting or re-tagging a memory preserves its access count.
+- The rank-cut consolidation selector never takes a tenant below
+  `demote_min_working_set` (default 100) and reports a skipped sweep as a retryable
+  failure instead of a completed flush.
+- API-key checks bound bcrypt process-wide, answer throttled checks with 429 and
+  `Retry-After`, skip bcrypt for an empty key, and re-check SQLite on a cache hit so a
+  revoked key cannot authenticate from cache. Admin key revocation is tenant-scoped.
+- MCP sessions authenticated with a read-only key list and accept only read-only tools.
+- Session TTLs are capped at 30 days; an out-of-range value can no longer overflow to a
+  negative TTL that deletes the session it just created.
+
+### Upgrade notes
+- Schema migrations are additive: v12 is reserved for the mainline graph schema, and
+  v13/v14 add the Agent Space tables plus `api_keys.role`. Existing 0.6.1-oss.1
+  databases migrate in place; take the usual Redis and SQLite backup first.
+- Re-run `node tools/setup/cli.mjs connect --client <client> --apply` after upgrading so
+  a deployed recall hook or bridge is replaced with the current runtime. Claude Code and
+  Codex hooks keep their existing registration; Copilot and Muse require opt-in
+  (`--recall-hook`), and Antigravity has no recall hook.
+- Version-1 vault archives still import. A version-1 reader ignores the new
+  `manifest.json` and unknown frontmatter keys, so an archive written here remains
+  readable by an older broker.
+
 ## Unreleased
 
 - Prebuilt multi-arch broker images (linux/amd64, linux/arm64) on

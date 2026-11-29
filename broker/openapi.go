@@ -210,12 +210,15 @@ func openAPISpec() map[string]interface{} {
 				},
 				"SessionStartRequest": map[string]interface{}{
 					"type": "object", "required": []string{"agent_id"},
-					"properties": map[string]interface{}{"agent_id": map[string]interface{}{"type": "string"}, "ttl_seconds": map[string]interface{}{"type": "integer", "minimum": 1, "default": defaultSessionTTLSeconds}},
+					"properties": map[string]interface{}{"agent_id": map[string]interface{}{"type": "string"}, "ttl_seconds": map[string]interface{}{"type": "integer", "minimum": 1, "maximum": maxSessionTTLSeconds, "default": defaultSessionTTLSeconds}},
 				},
 			},
 		},
 	}
 	paths := spec["paths"].(map[string]interface{})
+	for path, item := range spaceOpenAPIPaths() {
+		paths[path] = item
+	}
 	schemas := spec["components"].(map[string]interface{})["schemas"].(map[string]interface{})
 	for _, tool := range mcpToolList {
 		name := tool["name"].(string)

@@ -152,7 +152,7 @@ func TestRevokeByIDInvalidatesCache(t *testing.T) {
 	})
 	defer rdb.Close()
 
-	if err := revokeKey(context.Background(), db, rdb, keyID, ""); err != nil {
+	if err := revokeKey(context.Background(), db, rdb, "t1", keyID, ""); err != nil {
 		t.Fatalf("revokeKey with empty rawKey: %v", err)
 	}
 

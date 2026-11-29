@@ -136,6 +136,12 @@ func TestReadsHideResurrectedForgottenMemory(t *testing.T) {
 		t.Fatal(err)
 	}
 	files := exportVault(t, f.s, "t1")
+	// The archive also carries manifest.json, which is checked along with the
+	// Markdown below: it must not name the forgotten record either.
+	if strings.Contains(files[vaultManifestName], "gone-residue") {
+		t.Fatalf("manifest names a forgotten record:\n%s", files[vaultManifestName])
+	}
+	delete(files, vaultManifestName)
 	if len(files) != 1 || files["keep.md"] == "" {
 		names := []string{}
 		for name := range files {

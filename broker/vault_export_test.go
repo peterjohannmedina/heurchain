@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,7 +14,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/redis/go-redis/v9"
 	_ "modernc.org/sqlite"
 )
 
@@ -96,7 +99,7 @@ func exportVault(t *testing.T, s *Server, tenantID string) map[string]string {
 }
 
 // markdownBody returns the text between the frontmatter and the "## Metadata"
-// section — the part a customer actually opens the archive for.
+// section — the part a reader actually opens the archive for.
 func markdownBody(t *testing.T, md string) string {
 	t.Helper()
 	_, rest, ok := strings.Cut(strings.TrimPrefix(md, "---\n"), "\n---\n")
@@ -263,5 +266,77 @@ func TestVaultRecordText(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestVaultDownloadHasItsOwnWriteDeadline(t *testing.T) {
+	s := newExportTestServer(t)
+	t.Setenv("ADMIN_USER", "synthetic")
+	t.Setenv("ADMIN_PASS", "synthetic")
+	deadline := 50 * time.Millisecond
+	// Delay the first Redis read past the ordinary HTTP timeout.
+	s.rdb.AddHook(&slowExportScan{delay: 4 * deadline})
+	mux := http.NewServeMux()
+	mux.HandleFunc("/vault/export", s.logRequest(s.handleVaultExport))
+	mux.HandleFunc("/ordinary", func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(4 * deadline)
+		_, _ = io.WriteString(w, "ordinary")
+	})
+	server := httptest.NewUnstartedServer(mux)
+	server.Config.WriteTimeout = deadline
+	server.Start()
+	defer server.Close()
+
+	req, _ := http.NewRequest(http.MethodGet, server.URL+"/vault/export?tenant_id=synthetic", nil)
+	req.SetBasicAuth("synthetic", "synthetic")
+	res, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := zip.NewReader(bytes.NewReader(body), int64(len(body))); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := server.Client().Get(server.URL + "/ordinary"); err == nil {
+		defer r.Body.Close()
+		t.Fatal("ordinary route outlived the configured server deadline")
+	}
+}
+
+type slowExportScan struct{ delay time.Duration }
+
+func (h *slowExportScan) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (h *slowExportScan) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+func (h *slowExportScan) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if cmd.Name() == "scan" {
+			time.Sleep(h.delay)
+		}
+		return next(ctx, cmd)
+	}
+}
+
+func TestVaultExportDoesNotFinalizeAnInterruptedScan(t *testing.T) {
+	s := newExportTestServer(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var output bytes.Buffer
+	if err := s.streamVaultZIP(ctx, &output, "synthetic"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled export returned %v", err)
+	}
+	if err := s.rdb.Set(context.Background(), vecKey("synthetic", "wrong-type"), "invalid", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.streamVaultZIP(context.Background(), &output, "synthetic"); err == nil {
+		t.Fatal("incomplete Redis scan reported success")
+	}
+	if _, err := zip.NewReader(bytes.NewReader(output.Bytes()), int64(output.Len())); err == nil {
+		t.Fatal("failed scan finalized a ZIP")
 	}
 }

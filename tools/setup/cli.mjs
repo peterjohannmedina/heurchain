@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // One local flow for a self-hosted HeurChain broker: MCP entry, heurchain-memory
-// skill and automatic recall hook for Claude Code CLI or Codex CLI.
+// skill and, where the client has a qualified contract, automatic recall.
 // Node built-ins only. Dry run unless --apply. See docs/agent-setup.md.
 import {readFile} from 'node:fs/promises';
 import os from 'node:os';
@@ -9,19 +9,20 @@ import {CLIENTS,installPieces,removePieces,clientState,locations} from './instal
 import {detect,recallDefault,runtimeOf,serverFor,registerMcp,removeMcp,QUALIFIED,NAMES,MCP_NAME} from './clients.mjs';
 import {persistKey,removeKey,hasKey,variableFor,KEY} from './credentials.mjs';
 
-export const SETUP_VERSION='0.1.0-oss.1';
+export const SETUP_VERSION='0.2.0-oss.1';
 const help=`HeurChain self-hosted agent setup ${SETUP_VERSION} (Node 20 or later)
 
-  node tools/setup/cli.mjs connect --client claude|codex --tenant TENANT_ID
-        [--url http://127.0.0.1:8080] [--key-stdin] [--recall-hook|--no-recall-hook]
-        [--no-skill] [--client-version V] [--apply]
+  node tools/setup/cli.mjs connect --client claude|codex|copilot|antigravity|muse
+        --tenant TENANT_ID [--url http://127.0.0.1:8080] [--key-stdin]
+        [--recall-hook|--no-recall-hook] [--memory-rules] [--no-skill]
+        [--client-version V] [--apply]
       Verifies the broker and key (health, MCP initialize, tools/list; no writes),
       stores the key for this client, adds the MCP entry, installs the skill and,
       for qualified client builds, registers the automatic recall hook.
       The key comes from HEURCHAIN_API_KEY or, with --key-stdin, one line on stdin.
       A repeat run reuses the stored key. Without --apply only the plan is shown.
-  node tools/setup/cli.mjs uninstall --client claude|codex [--keep-key] [--apply]
-  node tools/setup/cli.mjs status --client claude|codex
+  node tools/setup/cli.mjs uninstall --client claude|codex|copilot|antigravity|muse [--keep-key] [--apply]
+  node tools/setup/cli.mjs status --client claude|codex|copilot|antigravity|muse
   node tools/setup/cli.mjs rollback --file FILE --backup BACKUP
   node tools/setup/cli.mjs --version
 
@@ -34,9 +35,9 @@ Review the hook in the client's /hooks; Codex runs it only after you trust it th
 export const disclosure='Automatic recall: before a prompt that looks like it depends on earlier work, a local hook sends up to 300 characters of the prompt (obvious secrets removed) to heurchain_search on your broker and adds up to 3 matching excerpts, labelled as hook-initiated, to that prompt. Self-contained prompts are not sent.';
 
 function fail(code,message){const e=new Error(message);e.safeCode=code;throw e;}
-const FLAGS=['--apply','--key-stdin','--recall-hook','--no-recall-hook','--no-skill','--keep-key'];
+const FLAGS=['--apply','--key-stdin','--recall-hook','--no-recall-hook','--memory-rules','--no-skill','--keep-key'];
 const VALUES=['--client','--tenant','--url','--client-version','--file','--backup'];
-const ALLOWED={connect:['--client','--tenant','--url','--key-stdin','--recall-hook','--no-recall-hook','--no-skill','--client-version','--apply'],uninstall:['--client','--keep-key','--apply'],status:['--client'],rollback:['--file','--backup']};
+const ALLOWED={connect:['--client','--tenant','--url','--key-stdin','--recall-hook','--no-recall-hook','--memory-rules','--no-skill','--client-version','--apply'],uninstall:['--client','--keep-key','--apply'],status:['--client'],rollback:['--file','--backup']};
 export function parse(args){
   const command=args[0],options={};
   for(let i=1;i<args.length;i++){
@@ -48,8 +49,10 @@ export function parse(args){
   }
   if(!ALLOWED[command])fail('E_ARGUMENTS','Unknown command. Run with --help.');
   const bad=Object.keys(options).find(k=>!ALLOWED[command].includes(k));if(bad)fail('E_ARGUMENTS',bad+' is not an option of '+command);
-  if(options['--client']!==undefined&&!CLIENTS.includes(options['--client']))fail('E_ARGUMENTS','--client must be claude (Claude Code CLI) or codex (Codex CLI). Other clients: see docs/agent-setup.md.');
+  if(options['--client']!==undefined&&!CLIENTS.includes(options['--client']))fail('E_ARGUMENTS','--client must be claude, codex, copilot, antigravity or muse. See docs/agent-setup.md.');
   if(options['--recall-hook']&&options['--no-recall-hook'])fail('E_ARGUMENTS','Choose --recall-hook or --no-recall-hook, not both.');
+  if(options['--memory-rules']&&options['--client']!=='antigravity')fail('E_ARGUMENTS','--memory-rules is offered only for Antigravity, which has no qualified recall hook.');
+  if(options['--recall-hook']&&options['--client']==='antigravity')fail('E_ARGUMENTS','Antigravity has no qualified recall hook; use --memory-rules.');
   if(options['--client-version']!==undefined&&!/^[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.]+)?$/.test(options['--client-version']))fail('E_ARGUMENTS','Client version must look like 2.1.329 or 0.170.0.');
   if(options['--tenant']!==undefined&&!/^[A-Za-z0-9-]{8,64}$/.test(options['--tenant']))fail('E_ARGUMENTS','Tenant ID must be the tenant_id returned by POST /admin/tenants.');
   return {command,options};
@@ -133,11 +136,11 @@ export async function main(argv,{env=process.env,home=os.homedir(),platform=proc
     :options['--recall-hook']?{enabled:true,source:'opt-in',reason:fallback.enabled?fallback.reason:'Explicit opt-in. '+fallback.reason}:{...fallback,source:'default'};
   const state=clientState({client,endpoint,tenantId:options['--tenant'],variable,enabled:recall.enabled});
   const keyResult=apply?(options['--key-stdin']||env.HEURCHAIN_API_KEY?await persist(variable,key,{platform,home}):{method:'reused stored key'}):{would_store:variable};
-  const pieces=await installPieces({client,state,skill:!options['--no-skill'],recallHook:recall.enabled,apply,home,env,node,platform});
+  const pieces=await installPieces({client,state,skill:!options['--no-skill'],recallHook:recall.enabled,memoryRules:options['--memory-rules']===true,apply,home,env,node,platform});
   const mcp=await registerMcp(client,serverFor(client,{endpoint,home,env,node,platform}),{apply,home,env});
   out(JSON.stringify({preview:!apply,client:NAMES[client],client_version:version,version_source:detected.version?'detected':version?'reported':'unknown',runtime,broker:{base,endpoint,...verified},
     key:{variable,...keyResult},mcp:{name:MCP_NAME[client],...mcp},...pieces,
-    recall:{...recall,disclosure,credential:'the same tenant key as the MCP entry (0.6.1-oss.1 has no read-only keys); the hook only calls heurchain_search',review:pieces.recall_hook?.review||null},
+    recall:{...recall,disclosure,credential:'the same tenant key as the MCP entry (this broker has no read-only keys); the hook only calls heurchain_search',review:pieces.recall_hook?.review||null},
     next:apply?['Restart '+NAMES[client]+' so it loads the MCP entry and hook.',client==='codex'&&recall.enabled?'Open /hooks in Codex and trust "HeurChain memory recall"; it does not run until you do.':'Run /hooks and /mcp to review the entries.']:['Re-run with --apply to make these changes.']}));
 }
 

@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 // HeurChain automatic recall hook (UserPromptSubmit, command handler) for a
-// self-hosted broker.
+// self-hosted broker. Claude Code, Codex and Muse send hook_event_name
+// "UserPromptSubmit"; Copilot may send hookEventName or no name, so its
+// registration passes --event UserPromptSubmit.
 //
 // Canonical source: tools/setup/recall-hook.mjs. `node tools/setup/cli.mjs connect`
 // copies this file into ~/.heurchain/<client>/ and registers it with the client.
 // Node built-ins only.
 //
-// Contract (qualified against a local 0.6.1-oss.1 broker; see docs/agent-setup.md):
+// Contract (qualified against a local 0.6.1-oss.1 broker; the search contract is unchanged; see docs/agent-setup.md):
 //   stdin  : the client's UserPromptSubmit JSON (hook_event_name, prompt, cwd, ...)
 //   stdout : nothing, or {"hookSpecificOutput":{"hookEventName":"UserPromptSubmit",
 //            "additionalContext":"..."}}, which Claude Code and Codex CLI place in
@@ -27,7 +29,7 @@ import {spawnSync} from 'node:child_process';
 import {homedir} from 'node:os';
 import {join} from 'node:path';
 
-export const RECALL_HOOK_VERSION = '1.3.0-oss.1';
+export const RECALL_HOOK_VERSION = '1.3.0-oss.2';
 export const OFF_VALUES = new Set(['off', '0', 'false', 'no', 'disabled']);
 const MAX_STDIN = 256 * 1024;
 
@@ -102,8 +104,12 @@ export function storedKey(variable, {platform = process.platform, home = homedir
   } catch { return ''; }
 }
 
-export function isPromptEvent(event) {
-  return Boolean(event) && (event.hook_event_name ?? event.hookEventName) === 'UserPromptSubmit';
+// Claude Code, Codex and Muse send hook_event_name "UserPromptSubmit"; Copilot
+// may send hookEventName or no name, so its registration passes --event.
+const PROMPT_EVENTS = new Set(['UserPromptSubmit', 'userPromptSubmitted']);
+export function isPromptEvent(event, assumed = '') {
+  const name = event && (event.hook_event_name ?? event.hookEventName);
+  return name === undefined ? PROMPT_EVENTS.has(assumed) : PROMPT_EVENTS.has(name);
 }
 
 // Only http(s) MCP endpoints; setup writes the broker's /mcp/sse URL here.
@@ -113,9 +119,9 @@ function endpointOf(state) {
   return url.href;
 }
 
-export async function recall(event, {state, env = process.env, fetchImpl = globalThis.fetch, readStored = storedKey} = {}) {
+export async function recall(event, {state, env = process.env, fetchImpl = globalThis.fetch, readStored = storedKey, assumedEvent = ''} = {}) {
   if (OFF_VALUES.has(String(env.HEURCHAIN_RECALL_HOOK || '').trim().toLowerCase()) || state.enabled === false) return null;
-  if (!isPromptEvent(event) || typeof event.prompt !== 'string' || !needsRecall(event.prompt)) return null;
+  if (!event || !isPromptEvent(event, assumedEvent) || typeof event.prompt !== 'string' || !needsRecall(event.prompt)) return null;
   const key = env[state.variable] || readStored(state.variable);
   if (!key) return null; // Not configured in this process: no lookup, no evidence.
   const timeoutMs = Math.min(Math.max(Number(state.timeout_ms) || 2500, 250), 8000);
@@ -153,7 +159,8 @@ async function main() {
     const state = JSON.parse(readFileSync(process.argv[at + 1], 'utf8'));
     let raw = '';
     for await (const chunk of process.stdin) { raw += chunk; if (raw.length > MAX_STDIN) return; }
-    const output = await recall(JSON.parse(raw), {state});
+    const ev = process.argv.indexOf('--event');
+    const output = await recall(JSON.parse(raw), {state, assumedEvent: ev > 0 ? process.argv[ev + 1] : ''});
     if (output) process.stdout.write(JSON.stringify(output));
   } catch (error) {
     // Optional recall: any failure means "no evidence", never a blocked prompt.

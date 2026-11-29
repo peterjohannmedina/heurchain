@@ -1,4 +1,4 @@
-# Installing HeurChain (self-hosted, broker 0.6.1-oss.1)
+# Installing HeurChain (self-hosted, broker 0.6.9-oss.1)
 
 Two supported paths: Docker Compose (recommended) or a native Linux service.
 Both run the same broker binary and need the same three services:
@@ -106,13 +106,18 @@ claude mcp add --transport http heurchain http://127.0.0.1:8080/mcp/sse \
   --header "X-HeurChain-API-Key: $KEY" --header "X-HeurChain-Tenant: $TENANT"
 ```
 
-For Claude Code and Codex CLI, `node tools/setup/cli.mjs connect` does this for you and keeps
-the key out of client config files; see [agent-setup.md](agent-setup.md).
+For Claude Code, Codex CLI, Copilot in VS Code, Antigravity and Muse Code,
+`node tools/setup/cli.mjs connect` does this for you and keeps the key out of client config
+files; see [agent-setup.md](agent-setup.md).
 
 Restarting the broker drops legacy SSE sessions (they live in memory); Streamable HTTP
 clients are unaffected.
 
 ### Opt in to restoring archived memories over MCP
+
+Vault export writes one Markdown file per record plus a `manifest.json` with file names,
+tiers, revisions and SHA-256 digests. Export and import have their own window
+(`server.vault_export_timeout_seconds`, default 1800). Version-1 archives still import.
 
 By default, restoring a vaulted memory requires the admin-only HTTP endpoint
 `POST /admin/vault/rehydrate`. To let MCP clients restore a memory by `doc_id`, set
@@ -132,6 +137,33 @@ remains admin-only either way.
 
 The similarly named `heurchain_promote` does the opposite: it conditionally archives
 an active memory. It does not boost retrieval or confirm that a fact is correct.
+
+## Maintenance mode
+
+Set `maintenance_mode: true` in `deploy/broker.yaml` and restart the broker before an
+index or Qdrant window. Background workers do not start, mutating memory/session/space
+routes and MCP tools return `503` with `Retry-After`, and `GET /ready` reports
+`maintenance_mode: true`. Read routes, `/health` and `/ready` keep serving. Admin tooling
+stays available:
+
+```sh
+curl -s -u "$ADMIN_USER:$ADMIN_PASS" http://127.0.0.1:8080/admin/index/outbox
+curl -s -u "$ADMIN_USER:$ADMIN_PASS" -X POST http://127.0.0.1:8080/admin/index/drain
+```
+
+The drain reports `complete: true` only when the outbox is empty; deferred retries and
+lease contention are reported as an incomplete drain. Turn the flag off and restart when
+the window ends.
+
+## Agent Space
+
+Authenticated API keys can create tenant-private spaces, manage membership, open and
+answer ticket threads, post standalone memories and read an ordered activity feed through
+`/v1/spaces` or the `heurchain_space_*` / `heurchain_ticket_*` MCP tools. A space is
+visible only to its members; a key from another tenant receives `404`. A key whose
+`api_keys.role` is `mcp-client-read` is capped at the `reader` role and its MCP session
+lists only read-only tools. The self-hosted broker does not mint that role; ordinary
+tenant keys can write.
 
 ## Exposing it beyond localhost
 
@@ -182,8 +214,32 @@ volume avoids that cost.
 ## Upgrading from the 1.x Node edition
 
 The 1.x Node/Ansible edition (last release 1.4.2) stored memories in its own Redis layout.
-Broker 0.6.1 uses a different data model and **does not read 1.x data in place**. Run the
+Broker 0.6.x uses a different data model and **does not read 1.x data in place**. Run the
 new stack alongside the old one, with separate Redis instances, and re-store the memories you
 want to keep through `POST /store` (an export script against the 1.x API is the simplest
 route). No automated 1.x migration tool ships in this release. Keep the 1.x deployment until
 you have checked the results.
+
+## Upgrading from 0.6.1-oss.1
+
+Broker 0.6.9-oss.1 keeps the same Redis record layout and applies additive schema
+migrations in place: v12 is reserved, v13 adds the Agent Space tables and
+`api_keys.role`, and v14 adds per-actor ticket preferences. Existing archives, sessions,
+memories and API keys continue to work.
+
+1. Stop the broker (or put it in maintenance mode) and back up Redis, SQLite and Qdrant
+   as described under [Backups](#backups).
+2. Replace the broker binary or image and start it. The migration log names each version
+   as it applies.
+3. Check `GET /health` reports `0.6.9-oss.1` and `GET /ready` is ready.
+4. Re-run agent setup for each client:
+   `node tools/setup/cli.mjs connect --client <client> --tenant <tenant_id> --apply`.
+   This replaces an older recall-hook runtime or bridge. Claude Code and Codex keep their
+   existing hook registration; Copilot and Muse hooks are opt-in; Antigravity uses a
+   bridge and an optional `--memory-rules` block.
+5. Export one tenant with `GET /vault/export` and inspect `manifest.json` before relying
+   on the new archive format. Version-1 archives remain importable.
+
+If you must roll back, restore the pre-upgrade Redis/SQLite backup rather than running an
+older binary against a migrated database. The new tables are additive, but older binaries
+do not understand the new session/space records.
