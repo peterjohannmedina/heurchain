@@ -5,8 +5,8 @@
   over HTTP/MCP, maintenance mode, MCP initialize instructions, idempotent store
   replays and the rank-cut working-set floor.
 - Agent setup now supports GitHub Copilot in VS Code, Antigravity and Muse Code in
-  addition to Claude Code and Codex. Copilot and Muse recall hooks are opt-in;
-  Antigravity uses a local stdio bridge and an optional `--memory-rules` block.
+  addition to Claude Code and Codex. Muse offers opt-in recall, Copilot uses portable
+  stdio MCP, and Antigravity CLI offers an optional `--memory-rules` block.
 - `AGENT_CONFIG.json` documents the Agent Space tools and the vault archive format.
 
 # Changelog (npm package)

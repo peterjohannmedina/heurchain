@@ -21,8 +21,8 @@ broker URL you give it. There is no hosted account, browser sign-in or OAuth.
 |---|---|---|---|
 | Claude Code CLI 2.1.329, Windows | `claude mcp add-json --scope user heurchain-local` (HTTP, key from a headers helper) | `~/.claude/skills/heurchain-memory/` | **On by default**: qualified on this broker build |
 | Codex CLI 0.170.0, Windows | `codex mcp add heurchain_local` (local stdio bridge) | `~/.agents/skills/heurchain-memory/` | **On by default** once you trust it in `/hooks`: qualified on this broker build |
-| Copilot in VS Code | `~/.copilot/mcp-config.json` (local stdio bridge) | `~/.copilot/skills/heurchain-memory/` | **Opt-in** with `--recall-hook`: `~/.copilot/hooks/heurchain.json` |
-| Antigravity | `~/.gemini/config/mcp_config.json` (local stdio bridge) | `~/.gemini/config/skills/heurchain-memory/` | **Not available**; opt in to `--memory-rules` for a marked block in `~/.gemini/GEMINI.md` |
+| Copilot in VS Code | `~/.copilot/mcp-config.json` (local stdio bridge) | `~/.copilot/skills/heurchain-memory/` | MCP and skill only |
+| Antigravity CLI | `~/.gemini/config/mcp_config.json` (local stdio bridge) | `~/.gemini/skills/heurchain-memory/` | **Not available**; opt in to `--memory-rules` for a marked block in `~/.gemini/GEMINI.md` |
 | Muse Code | Muse user settings through `muse mcp add --user` (local stdio bridge) | `~/.config/muse/skills/heurchain-memory/` | **Opt-in** with `--recall-hook`: Muse user settings |
 | Claude Code / Codex CLI, any other version or on macOS, Linux, WSL | Same | Same | **Off by default, unverified.** Opt in with `--recall-hook` |
 | Codex app, Claude Desktop, Gemini CLI and other MCP clients | Not handled by setup. Configure Streamable HTTP manually ([below](#other-mcp-clients)) | Copy the skill file manually | **Unsupported** |
@@ -31,8 +31,7 @@ broker URL you give it. There is no hosted account, browser sign-in or OAuth.
 against a local broker from this repository ([results](#qualification)). Hook delivery has
 changed between client releases before, so other builds stay opt-in until they pass
 the same check. The list lives in `QUALIFIED` in `tools/setup/clients.mjs`.
-Copilot and Muse hook contracts are shipped as opt-in because they were not
-qualified against this broker build; Antigravity has no prompt-hook contract.
+Muse offers an opt-in hook. Copilot and Antigravity CLI use the memory skill with MCP.
 
 ## One local flow
 
@@ -46,8 +45,8 @@ node tools/setup/cli.mjs connect --client claude --tenant <tenant_id> --apply
 ```
 
 Use `--client codex`, `--client copilot`, `--client antigravity` or `--client muse`.
-For Antigravity, add `--memory-rules` to install the standing rule. Copilot and Muse
-add `--recall-hook` if you want their opt-in prompt hook. Use
+For Antigravity CLI, add `--memory-rules` to install the standing rule. For Muse,
+add `--recall-hook` to enable its opt-in prompt hook. Use
 `--url https://memory.example.internal` when the broker is not at
 `http://127.0.0.1:8080`. Plain `http` is accepted only for loopback; use the TLS proxy
 from [install.md](install.md#exposing-it-beyond-localhost) otherwise. `--key-stdin`
@@ -64,10 +63,11 @@ Then restart the client and review what was added:
 - **Codex CLI:** `/mcp` lists `heurchain_local`. Open `/hooks` and **trust**
   *HeurChain memory recall*. Codex does not run a new or changed hook until you do,
   and setup never writes trust state for you.
-- **Copilot in VS Code:** open the MCP server list and the Chat customizations view;
-  the hook file is `~/.copilot/hooks/heurchain.json` and requires `chat.useHooks`.
-- **Antigravity:** refresh Manage MCP Servers. The bridge entry is
-  `heurchain-local`; the optional rule is a marked block in `~/.gemini/GEMINI.md`.
+- **Copilot in VS Code:** open the MCP server list and check `heurchain-local`.
+- **Antigravity CLI:** check `heurchain-local` in `/mcp` and `heurchain-memory` in `/skills`.
+  The optional rule is a marked block in `~/.gemini/GEMINI.md`. For manual skill
+  installation in the Antigravity App, Google documents `~/.gemini/config/skills/`.
+  [Antigravity skill locations](https://antigravity.google/docs/skills)
 - **Muse Code:** start a new session and check the HeurChain server and hooks in Muse
   settings or with `muse mcp list` / `muse hooks`.
 
@@ -77,8 +77,8 @@ Then restart the client and review what was added:
 |---|---|
 | API key | Windows: user environment variable `HEURCHAIN_LOCAL_<CLIENT>_KEY` (HKCU\Environment). macOS/Linux: `~/.heurchain/credentials.env`, mode 0600. Never in a client config, the state file or setup output |
 | Bridge / headers helper, hook runtime, secret-free state | `~/.heurchain/local/<client>/` (`heurchain-mcp-bridge.mjs`, `heurchain-recall-hook.mjs`, `client.json`) |
-| Hook registration | Claude Code: `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR`). Codex: `$CODEX_HOME/hooks.json`. Copilot: `~/.copilot/hooks/heurchain.json`. Muse: Muse user settings. Antigravity: no hook |
-| MCP entry | Claude Code/Codex/Muse: written by the client's own `mcp` command. Copilot/Antigravity: merged under `heurchain-local` in the client's JSON file |
+| Hook registration | Claude Code: `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR`). Codex: `$CODEX_HOME/hooks.json`. Muse: Muse user settings |
+| MCP entry | Claude Code and Codex: written by the client's own `mcp` command. Muse: generated by the Muse CLI and merged into user settings. Copilot and Antigravity CLI: merged under `heurchain-local` in the client's JSON file |
 
 Self-hosted files live under `~/.heurchain/local/`, apart from a hosted HeurChain
 setup in `~/.heurchain/<client>/`. The two never replace each other's hook. Both
@@ -91,8 +91,9 @@ use the same skill path. Setup replaces an existing `heurchain-memory` skill the
   The key can be left out on a repeat run; the stored one is reused.
 - **Upgrade:** after upgrading the broker or this repository, run `connect --apply`
   again. Changed runtimes and a changed hook command are replaced in place. Our hook
-  entry is never duplicated, and a changed MCP entry is replaced. Codex asks you to
-  trust the updated hook again.
+  entry is never duplicated, and a changed MCP entry is replaced. An explicit
+  `--recall-hook` or `--no-recall-hook` choice is saved. Carry the flag forward once if
+  you made the choice with an older setup. Codex asks you to trust the updated hook again.
 - **Uninstall:** `node tools/setup/cli.mjs uninstall --client <client> --apply` removes
   the MCP entry, the hook registration, the copied files, the optional Antigravity
   memory rule and the stored key (`--keep-key` keeps it). The skill is removed only if
@@ -113,10 +114,10 @@ this:
 
 `node tools/setup/cli.mjs rollback --file FILE --backup BACKUP` restores a backup.
 Unrelated hooks (including other `UserPromptSubmit` hooks) and settings are kept as
-they are, and a file with nothing to change is left byte-identical. MCP entries are
-added and removed only through the client's own command where one exists, by name.
-For Copilot and Antigravity, setup merges only the `heurchain-local` entry and keeps
-every other server and top-level setting.
+they are, and a file with nothing to change is left byte-identical. For Muse, setup
+validates the CLI-generated entry in a disposable profile before replacing the existing
+entry. For Copilot and Antigravity CLI, setup merges the `heurchain-local` entry and
+keeps every other server and top-level setting.
 
 ## Automatic recall
 
@@ -204,8 +205,7 @@ Every case also checked that unrelated settings and hooks in the profile were ke
 A separate disposable run showed that an unrelated Claude Code MCP server survives
 `connect`, a repeat `connect` (no changes, stored key reused) and `uninstall`.
 
-Not verified: macOS, Linux and WSL hook execution, the Codex app, Copilot in VS
-Code, Antigravity, Muse Code, any other client build, and a real model provider.
+The hook receipt covers the Windows builds listed above and uses a stand-in model provider.
 The stand-in shows what reaches the first model request, not how a model uses it.
 The 2026-11-20 receipt predates broker 0.6.9-oss.1; the hook's MCP tool contract
 (`tools/call heurchain_search`) is unchanged, but re-run the check against a

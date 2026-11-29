@@ -15,7 +15,8 @@
 > `node tools/setup/cli.mjs connect --client claude --tenant <tenant_id> --apply`
 > ([setup guide](https://github.com/peterjohannmedina/heurchain/blob/master/docs/agent-setup.md)).
 > Claude Code 2.1.329 and Codex CLI 0.170.0 on Windows are the qualified recall builds; other
-> builds, Copilot and Muse are opt-in, and Antigravity uses a standing memory rule instead.
+> Claude Code and Codex builds and Muse are opt-in. Copilot setup installs MCP and the skill.
+> Antigravity CLI also offers a standing memory rule.
 <!-- latest-update:end -->
 
 <!-- research:start (keep README.md and npm/README.md identical; checked by tools/readme-banner.test.mjs) -->

@@ -27,11 +27,11 @@ initial self-hosted broker is `v0.6.1`. npm packages use `npm-v*` tags.
   `heurchain_vault_export` returns the archive as an embedded `application/zip`
   resource instead of corrupting it as text.
 - Maintenance mode (`maintenance_mode: true`): background workers do not start,
-  mutating routes and MCP tools return 503, and `GET /ready` reports the fence. Admin
+  mutating REST routes return 503, MCP mutations return a tool error, and `GET /ready` reports the fence. Admin
   endpoints `GET /admin/index/outbox` and `POST /admin/index/drain` remain available.
 - Agent setup supports GitHub Copilot in VS Code, Antigravity and Muse Code alongside
-  Claude Code and Codex. Copilot and Muse have opt-in recall hooks; Antigravity uses a
-  local stdio bridge and an optional marker-delimited memory rule in `GEMINI.md`.
+  Claude Code and Codex. Muse has opt-in recall. Copilot uses portable stdio MCP and
+  Antigravity CLI offers a marked memory rule in `GEMINI.md`.
 
 ### Changed
 - A store that replays unchanged content adds no usage event, audit row or duplicate
@@ -52,9 +52,8 @@ initial self-hosted broker is `v0.6.1`. npm packages use `npm-v*` tags.
   v13/v14 add the Agent Space tables plus `api_keys.role`. Existing 0.6.1-oss.1
   databases migrate in place; take the usual Redis and SQLite backup first.
 - Re-run `node tools/setup/cli.mjs connect --client <client> --apply` after upgrading so
-  a deployed recall hook or bridge is replaced with the current runtime. Claude Code and
-  Codex hooks keep their existing registration; Copilot and Muse require opt-in
-  (`--recall-hook`), and Antigravity has no recall hook.
+  a deployed recall hook or bridge is replaced with the current runtime. Carry forward
+  an explicit `--recall-hook` or `--no-recall-hook` choice from older setup versions.
 - Version-1 vault archives still import. A version-1 reader ignores the new
   `manifest.json` and unknown frontmatter keys, so an archive written here remains
   readable by an older broker.

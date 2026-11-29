@@ -202,14 +202,16 @@ an active memory. It does not boost retrieval or confirm that a fact is correct.
 ## Maintenance mode
 
 Set `maintenance_mode: true` in `deploy/broker.yaml` and restart the broker before an
-index or Qdrant window. Background workers do not start, mutating memory/session/space
-routes and MCP tools return `503` with `Retry-After`, and `GET /ready` reports
-`maintenance_mode: true`. Read routes, `/health` and `/ready` keep serving. Admin tooling
-stays available:
+index or Qdrant window. Background workers stay stopped. Mutating memory, session and
+space REST routes return `503` with `Retry-After`. MCP initialization and read tools stay
+available, and calls to mutating tools return an MCP tool error. `/health`, `/ready` and the
+REST checkpoint resume route keep serving. `GET /ready` reports `maintenance_mode: true`.
+
+The admin index endpoints remain available and curl prompts for the password.
 
 ```sh
-curl -s -u "$ADMIN_USER:$ADMIN_PASS" http://127.0.0.1:8080/admin/index/outbox
-curl -s -u "$ADMIN_USER:$ADMIN_PASS" -X POST http://127.0.0.1:8080/admin/index/drain
+curl -fsS --user "$ADMIN_USER" http://127.0.0.1:8080/admin/index/outbox
+curl -fsS --user "$ADMIN_USER" -X POST http://127.0.0.1:8080/admin/index/drain
 ```
 
 The drain reports `complete: true` only when the outbox is empty; deferred retries and
@@ -295,11 +297,25 @@ memories and API keys continue to work.
 3. Check `GET /health` reports `0.6.9-oss.1` and `GET /ready` is ready.
 4. Re-run agent setup for each client:
    `node tools/setup/cli.mjs connect --client <client> --tenant <tenant_id> --apply`.
-   This replaces an older recall-hook runtime or bridge. Claude Code and Codex keep their
-   existing hook registration; Copilot and Muse hooks are opt-in; Antigravity uses a
-   bridge and an optional `--memory-rules` block.
-5. Export one tenant with `GET /vault/export` and inspect `manifest.json` before relying
-   on the new archive format. Version-1 archives remain importable.
+   Include `--recall-hook` or `--no-recall-hook` if you explicitly chose either setting in
+   an older setup that did not record the preference. The new setup remembers your choice.
+5. Export one tenant and inspect `manifest.json` before relying on the new archive format.
+   Version-1 archives remain importable. With the Bash variables from the quickstart:
+
+   ```bash
+   curl -fsS --user "$ADMIN_USER" "http://127.0.0.1:8080/vault/export?tenant_id=$TENANT" -o vault.zip
+   unzip -p vault.zip manifest.json
+   ```
+
+Compose uses private on-disk scratch space on the broker data volume for exports and
+restores. Keep enough free space for the compressed upload (up to 1 GiB per restore)
+and concurrent operations. Native installs can set `HEURCHAIN_VAULT_SCRATCH_DIR` to an
+existing writable directory with capacity for those operations. By default native installs
+use the operating system's temporary directory.
+
+An interrupted restore reports confirmed imported, skipped and failed counts, plus the
+interruption reason. If a Redis write lost its acknowledgement, the receipt also reports
+an `unconfirmed` count. The audit log records the outcome even after client disconnect.
 
 If you must roll back, restore the pre-upgrade Redis/SQLite backup rather than running an
 older binary against a migrated database. The new tables are additive, but older binaries

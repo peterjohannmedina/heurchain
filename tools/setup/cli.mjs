@@ -52,6 +52,7 @@ export function parse(args){
   if(options['--client']!==undefined&&!CLIENTS.includes(options['--client']))fail('E_ARGUMENTS','--client must be claude, codex, copilot, antigravity or muse. See docs/agent-setup.md.');
   if(options['--recall-hook']&&options['--no-recall-hook'])fail('E_ARGUMENTS','Choose --recall-hook or --no-recall-hook, not both.');
   if(options['--memory-rules']&&options['--client']!=='antigravity')fail('E_ARGUMENTS','--memory-rules is offered only for Antigravity, which has no qualified recall hook.');
+  if(options['--recall-hook']&&options['--client']==='copilot')fail('E_ARGUMENTS','Copilot setup supports MCP and the memory skill. Automatic recall is unavailable.');
   if(options['--recall-hook']&&options['--client']==='antigravity')fail('E_ARGUMENTS','Antigravity has no qualified recall hook; use --memory-rules.');
   if(options['--client-version']!==undefined&&!/^[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.]+)?$/.test(options['--client-version']))fail('E_ARGUMENTS','Client version must look like 2.1.329 or 0.170.0.');
   if(options['--tenant']!==undefined&&!/^[A-Za-z0-9-]{8,64}$/.test(options['--tenant']))fail('E_ARGUMENTS','Tenant ID must be the tenant_id returned by POST /admin/tenants.');
@@ -89,6 +90,15 @@ export async function preflight({base,endpoint,tenantId,key,fetchImpl=fetch}){
 async function readKey(options,env){
   if(options['--key-stdin']){let raw='';for await(const c of process.stdin){raw+=c;if(raw.length>4096)break;}return raw.split(/\r?\n/)[0].trim();}
   return String(env.HEURCHAIN_API_KEY||'').trim();
+}
+
+export function recallChoice(client,version,runtime,options,prior){
+  const fallback=recallDefault(client,version,runtime);
+  if(client==='copilot'||client==='antigravity')return {...fallback,source:'default'};
+  const preference=options['--no-recall-hook']?'opt-out':options['--recall-hook']?'opt-in':prior;
+  if(preference==='opt-out')return {enabled:false,source:preference,reason:'Automatic recall is explicitly disabled.'};
+  if(preference==='opt-in')return {enabled:true,source:preference,reason:'Automatic recall is explicitly enabled.'};
+  return {...fallback,source:'default'};
 }
 
 // keyStore: injectable for tools/setup/native-check.mjs, which keeps its
@@ -131,13 +141,13 @@ export async function main(argv,{env=process.env,home=os.homedir(),platform=proc
   if(!key)fail('E_ARGUMENTS','The stored key could not be read; provide it again.');
   const verified=await preflight({base,endpoint,tenantId:options['--tenant'],key});
   const detected=await detect(client,{env}),version=detected.version||options['--client-version']||null;
-  const fallback=recallDefault(client,version,runtime);
-  const recall=options['--no-recall-hook']?{enabled:false,source:'opt-out',reason:'Turned off with --no-recall-hook; an earlier HeurChain hook from this setup is unregistered.'}
-    :options['--recall-hook']?{enabled:true,source:'opt-in',reason:fallback.enabled?fallback.reason:'Explicit opt-in. '+fallback.reason}:{...fallback,source:'default'};
-  const state=clientState({client,endpoint,tenantId:options['--tenant'],variable,enabled:recall.enabled});
+  let prior=null;
+  try{prior=JSON.parse(await readFile(where.stateFile,'utf8'));}catch(e){if(e.code!=='ENOENT')throw e;}
+  const recall=recallChoice(client,version,runtime,options,prior?.recall_preference);
+  const state=clientState({client,endpoint,tenantId:options['--tenant'],variable,enabled:recall.enabled,recallPreference:recall.source==='default'?undefined:recall.source});
+  const {mcp,...pieces}=await installPieces({client,state,skill:!options['--no-skill'],recallHook:recall.enabled,memoryRules:options['--memory-rules']===true,apply,home,env,node,platform,
+    register:()=>registerMcp(client,serverFor(client,{endpoint,home,env,node,platform}),{apply,home,env})});
   const keyResult=apply?(options['--key-stdin']||env.HEURCHAIN_API_KEY?await persist(variable,key,{platform,home}):{method:'reused stored key'}):{would_store:variable};
-  const pieces=await installPieces({client,state,skill:!options['--no-skill'],recallHook:recall.enabled,memoryRules:options['--memory-rules']===true,apply,home,env,node,platform});
-  const mcp=await registerMcp(client,serverFor(client,{endpoint,home,env,node,platform}),{apply,home,env});
   out(JSON.stringify({preview:!apply,client:NAMES[client],client_version:version,version_source:detected.version?'detected':version?'reported':'unknown',runtime,broker:{base,endpoint,...verified},
     key:{variable,...keyResult},mcp:{name:MCP_NAME[client],...mcp},...pieces,
     recall:{...recall,disclosure,credential:'the same tenant key as the MCP entry (this broker has no read-only keys); the hook only calls heurchain_search',review:pieces.recall_hook?.review||null},

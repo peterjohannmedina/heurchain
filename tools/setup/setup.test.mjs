@@ -5,13 +5,13 @@ import assert from 'node:assert/strict';
 import {mkdtemp,mkdir,writeFile,readFile,readdir,rm} from 'node:fs/promises';
 import {existsSync} from 'node:fs';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {dirname,join} from 'node:path';
 import {needsRecall,redact,queryFor,recall,formatContext} from './recall-hook.mjs';
 import {headersFor,forward} from './mcp-bridge.mjs';
 import {mergeHooks,validateHooks,hookEntries,commandLine,installPieces,removePieces,locations,clientState,bundled,mergeRulesBlock,memoryRulesBlock} from './install.mjs';
 import {transact,rollback} from './configure.mjs';
 import {recallDefault,registerMcp,removeMcp,serverFor,mergeMcpJson} from './clients.mjs';
-import {parse,endpointFor} from './cli.mjs';
+import {parse,endpointFor,recallChoice} from './cli.mjs';
 import {persistKey,removeKey,hasKey} from './credentials.mjs';
 
 const KEY='hc_'+'a'.repeat(32),TENANT='00000000-0000-4000-8000-000000000001';
@@ -176,6 +176,7 @@ test('MCP registration: identical entry is a no-op, a changed one is replaced', 
 test('CLI arguments: strict options and safe URLs', () => {
   assert.throws(()=>parse(['connect','--client','nope']),/claude, codex, copilot/);
   assert.throws(()=>parse(['connect','--client','antigravity','--recall-hook']),/no qualified recall hook/);
+  assert.throws(()=>parse(['connect','--client','copilot','--recall-hook']),/Automatic recall is unavailable/);
   assert.throws(()=>parse(['connect','--client','claude','--memory-rules']),/only for Antigravity/);
   assert.throws(()=>parse(['connect','--recall-hook','--no-recall-hook']),/not both/);
   assert.throws(()=>parse(['connect','--key','x']),/Unknown/);
@@ -199,7 +200,7 @@ test('key storage on POSIX: private file, presence check, removal', async () => 
 
 test('the copied runtimes contain no hosted endpoint', async () => {
   for(const text of [await bundled.hook(),await bundled.bridge()])assert.doesNotMatch(text,/api\.heurchain\.com|hc_client_/);
-  const files=await readdir(new URL('./templates/',import.meta.url));assert.deepEqual(files.sort(),['recall-hook.claude.json','recall-hook.codex.json','recall-hook.copilot.json','recall-hook.muse.json']);
+  const files=await readdir(new URL('./templates/',import.meta.url));assert.deepEqual(files.sort(),['recall-hook.claude.json','recall-hook.codex.json','recall-hook.muse.json']);
 });
 
 test('a linked parent folder is refused; a linked ancestor is fine', async () => {
@@ -215,39 +216,32 @@ test('a linked parent folder is refused; a linked ancestor is fine', async () =>
   }finally{await rm(home,{recursive:true,force:true});}
 });
 
-test('hook: Copilot event aliases and an assumed UserPromptSubmit', async () => {
-  const s=state('copilot');let calls=0;
-  const fetchImpl=async()=>{calls++;return new Response(JSON.stringify({jsonrpc:'2.0',id:1,result:{content:[{type:'text',text:JSON.stringify({results:[{id:'r1',text:'rollout 17 minutes',bm25_rank:1}]})}]}}),{headers:{'content-type':'application/json'}});};
-  const named=await recall({hookEventName:'userPromptSubmitted',prompt:'What rollout did we agree?'},{state:s,env:{[s.variable]:KEY},fetchImpl});
-  assert.match(named.hookSpecificOutput.additionalContext,/rollout 17 minutes/);
-  const assumed=await recall({prompt:'What rollout did we agree?'},{state:s,env:{[s.variable]:KEY},fetchImpl,assumedEvent:'UserPromptSubmit'});
-  assert.match(assumed.hookSpecificOutput.additionalContext,/rollout 17 minutes/);
-  assert.equal(calls,2);
-});
-
-test('Copilot: JSON MCP entry, owned hook file, repeat, opt-out and uninstall', async () => {
+test('Copilot: portable MCP and skill preserve an existing hook file', async () => {
   const {home,env}=await profile();
   try{
     const where=locations('copilot',{home,env});
     await mkdir(join(home,'.copilot'),{recursive:true});
     await writeFile(where.mcpFile,JSON.stringify({mcpServers:{other:{command:'other-server'}}},null,2)+'\n');
     const server=serverFor('copilot',{endpoint:'http://127.0.0.1:8080/mcp/sse',home,env,node,platform:'linux'});
-    assert.equal(server.type,'local');assert.deepEqual(server.tools,['*']);
+    assert.equal(server.type,'stdio');assert.deepEqual(server.tools,['*']);
     await registerMcp('copilot',server,{apply:true,home,env});
     let mcp=JSON.parse(await readFile(where.mcpFile,'utf8'));
     assert.deepEqual(mcp.mcpServers.other,{command:'other-server'});
     assert.equal(mcp.mcpServers['heurchain-local'].command,node);
     assert.equal((await registerMcp('copilot',server,{apply:true,home,env})).changed,false);
     const args={client:'copilot',state:state('copilot'),home,env,node,platform:'linux'};
-    await installPieces({...args,recallHook:true,apply:true});
-    const hooks=JSON.parse(await readFile(where.hooksFile,'utf8'));
-    assert.equal(hooks.version,1);
-    assert.match(hooks.hooks.userPromptSubmitted[0].command,/--event UserPromptSubmit$/);
-    assert.ok(existsSync(where.skillFile));
-    assert.ok((await installPieces({...args,recallHook:true,apply:true})).results.every(r=>!r.changed));
+    const hooksFile=join(home,'.copilot','hooks','heurchain.json');
+    const edited='{"version":1,"hooks":{"userPromptSubmitted":[{"command":"echo user hook"}]}}\n';
+    await mkdir(dirname(hooksFile),{recursive:true});
+    await writeFile(hooksFile,edited);
+    await assert.rejects(installPieces({...args,recallHook:true,apply:true}),/Automatic recall is not supported/);
+    assert.equal(existsSync(where.stateFile),false);
     await installPieces({...args,recallHook:false,apply:true});
-    assert.equal(existsSync(where.hooksFile),false,'opt-out removes the owned hook file');
+    assert.ok(existsSync(where.skillFile));
+    assert.equal(existsSync(where.hookScript),false);
+    assert.equal(await readFile(hooksFile,'utf8'),edited);
     await removePieces({client:'copilot',home,env,apply:true});
+    assert.equal(await readFile(hooksFile,'utf8'),edited);
     await removeMcp('copilot',{apply:true,home,env});
     mcp=JSON.parse(await readFile(where.mcpFile,'utf8'));
     assert.deepEqual(mcp.mcpServers,{other:{command:'other-server'}});
@@ -258,6 +252,10 @@ test('Antigravity: stdio bridge, marked memory rule, repeat and uninstall', asyn
   const {home,env}=await profile();
   try{
     const where=locations('antigravity',{home,env});
+    assert.equal(where.skillFile,join(home,'.gemini','skills','heurchain-memory','SKILL.md'));
+    const oldSkill=join(home,'.gemini','config','skills','heurchain-memory','SKILL.md');
+    await mkdir(dirname(oldSkill),{recursive:true});
+    await writeFile(oldSkill,'User-edited fixture');
     await mkdir(join(home,'.gemini','config'),{recursive:true});
     await writeFile(where.mcpFile,JSON.stringify({mcpServers:{other:{command:'other-server'}}},null,2)+'\n');
     await writeFile(where.rulesFile,'# Global rules\n\nKeep this.\n');
@@ -273,6 +271,7 @@ test('Antigravity: stdio bridge, marked memory rule, repeat and uninstall', asyn
     assert.match(rules,/heurchain-memory:start/);assert.match(rules,/Keep this\./);
     assert.equal((await installPieces({...args,recallHook:false,memoryRules:true,apply:true})).results.every(r=>!r.changed),true);
     await removePieces({client:'antigravity',home,env,apply:true});
+    assert.equal(await readFile(oldSkill,'utf8'),'User-edited fixture');
     assert.doesNotMatch(await readFile(where.rulesFile,'utf8'),/heurchain-memory:start/);
     assert.match(await readFile(where.rulesFile,'utf8'),/Keep this\./);
     await removeMcp('antigravity',{apply:true,home,env});
@@ -287,12 +286,24 @@ test('Muse: schema_version, settings hook merge, CLI add and uninstall', async (
     await mkdir(join(home,'.config','muse'),{recursive:true});
     await writeFile(where.hooksFile,JSON.stringify({theme:'dark',hooks:{Stop:[{hooks:[{type:'command',command:'echo other'}]}]}},null,2)+'\n');
     const server=serverFor('muse',{endpoint:'http://127.0.0.1:8080/mcp/sse',home,env,node,platform:'linux'});
-    const runImpl=async(name,args)=>{
+    let addFailure=null;
+    const runImpl=async(name,args,{env:cliEnv})=>{
       assert.equal(name,'muse');
-      const file=where.hooksFile,data=JSON.parse(await readFile(file,'utf8'));
-      data.mcpServers=data.mcpServers||{};
-      if(args[1]==='add'){data.mcpServers.heurchain_local={command:args[5],args:args.slice(6)};await writeFile(file,JSON.stringify(data,null,2)+'\n');return {code:0};}
-      if(args[1]==='remove'){delete data.mcpServers.heurchain_local;await writeFile(file,JSON.stringify(data,null,2)+'\n');return {code:0};}
+      const file=locations('muse',{home,env:cliEnv}).hooksFile;
+      if(args[1]==='add'){
+        assert.notEqual(file,where.hooksFile);
+        if(addFailure==='command')return {code:1,stderr:'synthetic CLI failure'};
+        const entry={type:'stdio',command:addFailure==='validation'?'unexpected':args[5],args:args.slice(6)};
+        await mkdir(dirname(file),{recursive:true});
+        await writeFile(file,JSON.stringify({mcpServers:{heurchain_local:entry},schema_version:1}));
+        return {code:0};
+      }
+      if(args[1]==='remove'){
+        const data=JSON.parse(await readFile(file,'utf8'));
+        delete data.mcpServers.heurchain_local;
+        await writeFile(file,JSON.stringify(data,null,2)+'\n');
+        return {code:0};
+      }
       return {code:1};
     };
     await registerMcp('muse',server,{apply:true,home,env,runImpl});
@@ -305,6 +316,20 @@ test('Muse: schema_version, settings hook merge, CLI add and uninstall', async (
     assert.equal(settings.hooks.Stop[0].hooks[0].command,'echo other');
     assert.equal(settings.hooks.UserPromptSubmit.length,1);
     assert.ok((await installPieces({...args,recallHook:true,apply:true})).results.every(r=>!r.changed));
+    const original=await readFile(where.hooksFile,'utf8');
+    const previousState=await readFile(where.stateFile,'utf8');
+    const upgrade={...server,args:['new-bridge']};
+    for(const [mode,message] of [['command',/mcp add failed/],['validation',/did not generate/]]){
+      addFailure=mode;
+      await assert.rejects(installPieces({...args,state:{...args.state,enabled:false},recallHook:false,apply:true,
+        register:()=>registerMcp('muse',upgrade,{apply:true,home,env,runImpl})}),message);
+      assert.equal(await readFile(where.hooksFile,'utf8'),original);
+      assert.equal(await readFile(where.stateFile,'utf8'),previousState);
+      assert.ok(existsSync(where.hookScript));
+    }
+    addFailure=null;
+    assert.equal((await registerMcp('muse',upgrade,{apply:true,home,env,runImpl})).replaced,true);
+    assert.deepEqual(JSON.parse(await readFile(where.hooksFile,'utf8')).mcpServers.heurchain_local.args,upgrade.args);
     await removePieces({client:'muse',home,env,apply:true});
     settings=JSON.parse(await readFile(where.hooksFile,'utf8'));
     assert.equal(settings.schema_version,1);assert.equal(settings.theme,'dark');
@@ -322,4 +347,11 @@ test('JSON MCP merge is idempotent and preserves unrelated servers', () => {
   assert.equal(mergeMcpJson(one,'heurchain-local',{command:'node',args:['b']}),one);
   const removed=JSON.parse(mergeMcpJson(one,'heurchain-local',null,{remove:true}));
   assert.deepEqual(removed.mcpServers,{other:{command:'x'}});assert.equal(removed.theme,'dark');
+});
+
+test('explicit recall preference survives an upgrade until changed', () => {
+  assert.equal(recallChoice('codex','0.170.0','macos',{},'opt-in').enabled,true);
+  assert.equal(recallChoice('claude','2.1.329','windows',{},'opt-out').enabled,false);
+  assert.equal(recallChoice('codex','0.170.0','macos',{'--no-recall-hook':true},'opt-in').source,'opt-out');
+  assert.equal(recallChoice('copilot',null,'macos',{},'opt-in').enabled,false);
 });

@@ -10,7 +10,7 @@ import {join,dirname,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createHash} from 'node:crypto';
 import os from 'node:os';
-import {transact} from './configure.mjs';
+import {rollback,transact} from './configure.mjs';
 
 const here=dirname(fileURLToPath(import.meta.url));
 export const HOOK_FILE='heurchain-recall-hook.mjs',BRIDGE_FILE='heurchain-mcp-bridge.mjs',STATE_FILE='client.json';
@@ -29,11 +29,10 @@ export function locations(client,{home=os.homedir(),env=process.env}={}){
   }
   // Codex documents $HOME/.agents/skills as the personal skill folder.
   if(client==='codex')return {...common,skillFile:join(home,'.agents','skills','heurchain-memory','SKILL.md'),hooksFile:join(env.CODEX_HOME||join(home,'.codex'),'hooks.json')};
-  // Copilot in VS Code reads one JSON file per hook source under ~/.copilot/hooks.
-  // HeurChain owns heurchain.json outright; other hook files are untouched.
+  // Copilot setup installs the skill and portable MCP entry.
   if(client==='copilot'){
     const copilot=env.COPILOT_HOME||join(home,'.copilot');
-    return {...common,skillFile:join(copilot,'skills','heurchain-memory','SKILL.md'),hooksFile:join(copilot,'hooks','heurchain.json'),mcpFile:join(copilot,'mcp-config.json'),hookFormat:'copilot'};
+    return {...common,skillFile:join(copilot,'skills','heurchain-memory','SKILL.md'),hooksFile:null,mcpFile:join(copilot,'mcp-config.json')};
   }
   // Muse Code user settings hold hooks (Claude-style) and require schema_version 1.
   if(client==='muse'){
@@ -43,7 +42,7 @@ export function locations(client,{home=os.homedir(),env=process.env}={}){
   // Antigravity has no qualified recall-hook contract. Its MCP entry runs a
   // local bridge; an opt-in marked memory rule can stand in for a hook.
   if(client==='antigravity'){
-    return {...common,skillFile:join(home,'.gemini','config','skills','heurchain-memory','SKILL.md'),hooksFile:null,mcpFile:join(home,'.gemini','config','mcp_config.json'),rulesFile:join(home,'.gemini','GEMINI.md')};
+    return {...common,skillFile:join(home,'.gemini','skills','heurchain-memory','SKILL.md'),hooksFile:null,mcpFile:join(home,'.gemini','config','mcp_config.json'),rulesFile:join(home,'.gemini','GEMINI.md')};
   }
   throw Error('Unsupported client: '+client);
 }
@@ -115,22 +114,6 @@ export function mergeHooks(original,entries,{script,remove=false,defaults={}}){
   return original.trim()&&JSON.stringify(JSON.parse(original))===JSON.stringify(data)?original:next;
 }
 
-// Copilot reads one JSON file per hook source. HeurChain owns heurchain.json,
-// so the file contains only our entries and is written or removed whole.
-function copilotHooks(entries){return JSON.stringify({version:1,hooks:entries},null,2)+'\n';}
-function ourCopilotGroup(group,script){return Array.isArray(group)&&group.length>0&&group.every(h=>typeof h?.command==='string'&&slash(h.command).includes(slash(script)));}
-export function validateCopilotHooks(after,{script,expectOurs}){
-  const data=after===undefined||after===null||String(after).trim()===''?null:JSON.parse(after);
-  if(data===null){if(expectOurs)throw Error('HeurChain hook file is empty; nothing was written.');return;}
-  if(!data||typeof data!=='object'||Array.isArray(data)||data.version!==1||!data.hooks||typeof data.hooks!=='object'||Array.isArray(data.hooks))throw Error('Hook file is not a Copilot v1 hook object; nothing was written.');
-  const group=data.hooks.userPromptSubmitted;
-  if(group===undefined){if(expectOurs)throw Error('HeurChain hook entry missing; nothing was written.');return;}
-  if(!ourCopilotGroup(group,script))throw Error('Hook file would not hold exactly the expected HeurChain entry; nothing was written.');
-}
-function copilotOursOnly(text,script){
-  try{const data=JSON.parse(text);return data?.version===1&&data?.hooks&&Object.keys(data.hooks).length===1&&ourCopilotGroup(data.hooks.userPromptSubmitted,script);}catch{return false;}
-}
-
 // Checked before the merged hook file replaces the old one: it parses, every
 // top-level setting and every hook that is not ours is unchanged, and ours
 // appears exactly once (or not at all after removal).
@@ -150,8 +133,8 @@ export function otherHeurChainHooks(text,script){
   try{const data=text.trim()?JSON.parse(text):{};return Object.values(data.hooks||{}).flat().filter(g=>otherHeurChain(g,script)).length;}catch{return 0;}
 }
 
-export function clientState({client,endpoint,tenantId,variable,enabled=true}){
-  return {schema_version:1,client,endpoint,tenant_id:tenantId,variable,enabled,timeout_ms:2500,limit:3,min_dense_score:0.55,max_chars:2000};
+export function clientState({client,endpoint,tenantId,variable,enabled=true,recallPreference}){
+  return {schema_version:1,client,endpoint,tenant_id:tenantId,variable,enabled,recall_preference:recallPreference,timeout_ms:2500,limit:3,min_dense_score:0.55,max_chars:2000};
 }
 
 // The skill path is shared with a hosted HeurChain setup. Replace a
@@ -186,55 +169,58 @@ export function mergeRulesBlock(original,block,{remove=false}={}){
   return next===text?original:next;
 }
 
-export async function installPieces({client,state,skill=true,recallHook,memoryRules=false,apply=false,home,env,node,platform}){
+export async function installPieces({client,state,skill=true,recallHook,memoryRules=false,apply=false,home,env,node,platform,register}){
   const where=locations(client,{home,env}),results=[];
-  const step=async(piece,file,transform,validate)=>{const r=await transact(file,transform,{apply,createParents:true,validate});results.push({piece,file,...r});};
+  if(recallHook&&!where.hooksFile)throw Error('Automatic recall is not supported for '+client+'.');
+  if(memoryRules&&!where.rulesFile)throw Error('--memory-rules is offered only for Antigravity.');
   const stateText=JSON.stringify(state,null,2)+'\n';
   if(/\bhc_[0-9a-f]{32}\b/i.test(stateText))throw Error('Refusing to write a credential into client state.');
-  // Runtimes and their state come before the entries that run them.
-  const bridge=await bundled.bridge(),hook=await bundled.hook();
-  await step('mcp-bridge-runtime',where.bridgeScript,()=>bridge);
-  await step('client-state',where.stateFile,()=>stateText);
-  if(skill)await step('skill',where.skillFile,skillTransform(await bundled.skill()));
+  const bridge=await bundled.bridge(),skillText=skill?await bundled.skill():null;
+  const steps=[];
+  const step=(piece,file,transform,validate)=>steps.push({piece,file,transform,validate});
+  step('mcp-bridge-runtime',where.bridgeScript,()=>bridge);
+  step('client-state',where.stateFile,()=>stateText);
+  if(skill)step('skill',where.skillFile,skillTransform(skillText));
 
   let recall=null;
-  if(recallHook&&!where.hooksFile)throw Error('Automatic recall is not supported for '+client+'; use --memory-rules for a standing instruction instead.');
   if(where.hooksFile){
     const template=await bundled.template(client),command=commandLine(where.hookScript,where.stateFile,{node,env,platform});
     const entries=hookEntries(template,{command});
+    const defaults=where.hookFormat==='muse'?{schema_version:1}:{};
     if(recallHook){
+      const hook=await bundled.hook();
       const version=/RECALL_HOOK_VERSION = '([^']+)'/.exec(hook)?.[1];
       if(!version)throw Error('Bundled recall hook has no version.');
-      await step('recall-hook-runtime',where.hookScript,()=>hook);
-      if(where.hookFormat==='copilot'){
-        const text=copilotHooks(entries);
-        await step('recall-hook-registration',where.hooksFile,()=>text,(after)=>validateCopilotHooks(after,{script:where.hookScript,expectOurs:true}));
-      }else{
-        const defaults=where.hookFormat==='muse'?{schema_version:1}:{};
-        await step('recall-hook-registration',where.hooksFile,text=>mergeHooks(text,entries,{script:where.hookScript,defaults}),(after,before)=>validateHooks(after,before,{script:where.hookScript,expectOurs:true,defaults}));
-      }
-      recall={version,sha256:sha(hook),event:where.hookFormat==='copilot'?'userPromptSubmitted':'UserPromptSubmit',command,review:JSON.parse(template).review};
-    }else{
-      // Opting out unregisters a hook an earlier run installed; the copied runtime is removed below.
-      if(where.hookFormat==='copilot'){
-        await step('recall-hook-registration',where.hooksFile,text=>{
-          if(!text.trim())return text;
-          if(!copilotOursOnly(text,where.hookScript))throw Error('The HeurChain Copilot hook file contains entries setup does not own; review it manually.');
-          return '';
-        },(after)=>validateCopilotHooks(after,{script:where.hookScript,expectOurs:false}));
-        if(apply&&existsSync(where.hooksFile)&&(await readFile(where.hooksFile,'utf8')).trim()===''){await unlink(where.hooksFile);results.push({piece:'recall-hook-registration',file:where.hooksFile,changed:true,applied:true,removed:true});}
-      }else{
-        await step('recall-hook-registration',where.hooksFile,text=>text?mergeHooks(text,entries,{script:where.hookScript,remove:true}):text,(after,before)=>validateHooks(after,before,{script:where.hookScript,expectOurs:false}));
-      }
-      if(apply&&existsSync(where.hookScript)){await unlink(where.hookScript);results.push({piece:'recall-hook-runtime',file:where.hookScript,changed:true,applied:true,removed:true});}
+      step('recall-hook-runtime',where.hookScript,()=>hook);
+      recall={version,sha256:sha(hook),event:'UserPromptSubmit',command,review:JSON.parse(template).review};
     }
+    step('recall-hook-registration',where.hooksFile,
+      text=>text||recallHook?mergeHooks(text,entries,{script:where.hookScript,remove:!recallHook,defaults}):text,
+      (after,before)=>validateHooks(after,before,{script:where.hookScript,expectOurs:Boolean(recallHook),defaults}));
   }
-  if(memoryRules){
-    if(!where.rulesFile)throw Error('--memory-rules is offered only for Antigravity, which has no qualified recall hook.');
-    await step('memory-rules',where.rulesFile,text=>mergeRulesBlock(text,memoryRulesBlock()));
+  if(memoryRules)step('memory-rules',where.rulesFile,text=>mergeRulesBlock(text,memoryRulesBlock()));
+
+  try{
+    for(const {piece,file,transform,validate} of steps){
+      const r=await transact(file,transform,{apply,createParents:true,validate});
+      results.push({piece,file,...r});
+    }
+    const mcp=await register?.();
+    if(where.hooksFile&&!recallHook&&apply&&existsSync(where.hookScript)){
+      await unlink(where.hookScript);
+      results.push({piece:'recall-hook-runtime',file:where.hookScript,changed:true,applied:true,removed:true});
+    }
+    let others=0;try{if(where.hooksFile)others=otherHeurChainHooks(await readFile(where.hooksFile,'utf8'),where.hookScript);}catch{}
+    return {results,recall_hook:recall,other_heurchain_hooks:others,mcp};
+  }catch(error){
+    const conflicts=[];
+    for(const {file,backup} of results.reverse()){
+      if(!backup)continue;
+      try{await rollback(file,backup);}catch{conflicts.push(file);}
+    }
+    if(conflicts.length)throw Error(error.message+' Rollback requires manual review of '+conflicts.join(', ')+'.');
+    throw error;
   }
-  let others=0;try{if(where.hooksFile)others=otherHeurChainHooks(await readFile(where.hooksFile,'utf8'),where.hookScript);}catch{}
-  return {results,recall_hook:recall,other_heurchain_hooks:others};
 }
 
 // Uninstall: unregister the hook, then remove the files setup copied. The skill
@@ -242,20 +228,9 @@ export async function installPieces({client,state,skill=true,recallHook,memoryRu
 export async function removePieces({client,apply=false,home,env}){
   const where=locations(client,{home,env}),results=[];
   if(where.hooksFile){
-    if(where.hookFormat==='copilot'){
-      if(existsSync(where.hooksFile)){
-        const text=await readFile(where.hooksFile,'utf8');
-        if(copilotOursOnly(text,where.hookScript)){
-          const r=await transact(where.hooksFile,()=>'',{apply,createParents:true,validate:(after)=>validateCopilotHooks(after,{script:where.hookScript,expectOurs:false})});
-          results.push({piece:'recall-hook-registration',file:where.hooksFile,...r});
-          if(apply){await unlink(where.hooksFile);}
-        }else results.push({piece:'recall-hook-registration',file:where.hooksFile,changed:false,kept:'contains entries setup does not own; left in place'});
-      }
-    }else{
-      const template=await bundled.template(client),entries=hookEntries(template,{command:'node'});
-      const r=await transact(where.hooksFile,text=>text?mergeHooks(text,entries,{script:where.hookScript,remove:true}):text,{apply,createParents:true,validate:(after,before)=>validateHooks(after,before,{script:where.hookScript,expectOurs:false})});
-      results.push({piece:'recall-hook-registration',file:where.hooksFile,...r});
-    }
+    const template=await bundled.template(client),entries=hookEntries(template,{command:'node'});
+    const r=await transact(where.hooksFile,text=>text?mergeHooks(text,entries,{script:where.hookScript,remove:true}):text,{apply,createParents:true,validate:(after,before)=>validateHooks(after,before,{script:where.hookScript,expectOurs:false})});
+    results.push({piece:'recall-hook-registration',file:where.hooksFile,...r});
   }
   if(where.rulesFile&&existsSync(where.rulesFile)){
     const r=await transact(where.rulesFile,text=>mergeRulesBlock(text,'',{remove:true}),{apply,validate:(after,before)=>{
@@ -271,7 +246,8 @@ export async function removePieces({client,apply=false,home,env}){
   }
   const skill=await bundled.skill();
   let skillNow=null;try{skillNow=(await readFile(where.skillFile,'utf8')).replace(/\r\n/g,'\n');}catch{}
-  const files=[where.hookScript,where.bridgeScript,where.stateFile];
+  const files=[where.bridgeScript,where.stateFile];
+  if(where.hooksFile)files.push(where.hookScript);
   if(skillNow!==null){if(skillNow===skill)files.push(where.skillFile);else results.push({piece:'skill',file:where.skillFile,changed:false,kept:'differs from the bundled skill; left in place'});}
   for(const file of files){
     if(!existsSync(file))continue;

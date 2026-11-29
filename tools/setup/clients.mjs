@@ -2,8 +2,7 @@
 // Claude Code and Codex use their own `mcp` commands; Copilot in VS Code and
 // Antigravity read a JSON file, which setup merges under one owned name; Muse
 // Code uses `muse mcp add --user`. Every path preserves unrelated entries.
-import {readFile} from 'node:fs/promises';
-import {existsSync} from 'node:fs';
+import {mkdtemp,readFile,rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import os from 'node:os';
 import {spawnClient} from './winspawn.mjs';
@@ -23,7 +22,6 @@ export const QUALIFIED={
 };
 export const NAMES={claude:'Claude Code CLI',codex:'Codex CLI',copilot:'GitHub Copilot in VS Code',antigravity:'Antigravity',muse:'Muse Code'};
 export const MCP_NAME={claude:'heurchain-local',codex:'heurchain_local',copilot:'heurchain-local',antigravity:'heurchain-local',muse:'heurchain_local'};
-const HAS_HOOK={claude:true,codex:true,copilot:true,muse:true,antigravity:false};
 
 export function runtimeOf({platform=process.platform,release=os.release(),env=process.env}={}){
   if(platform==='win32')return 'windows';
@@ -36,7 +34,8 @@ export function recallDefault(client,version,runtime){
   const hit=(QUALIFIED[client]||[]).find(q=>q.version===version&&q.runtimes.includes(runtime));
   if(hit)return {enabled:true,reason:`${NAMES[client]} ${version} on ${runtime} is qualified against this broker build (${hit.evidence}).`};
   const list=(QUALIFIED[client]||[]).map(q=>q.version+' ('+q.runtimes.join(', ')+')').join(', ')||'none';
-  if(!HAS_HOOK[client])return {enabled:false,reason:`${NAMES[client]} has no qualified recall hook. Use --memory-rules for a standing instruction instead.`};
+  if(client==='copilot')return {enabled:false,reason:'Copilot setup supports MCP and the memory skill.'};
+  if(client==='antigravity')return {enabled:false,reason:`${NAMES[client]} has no qualified recall hook. Use --memory-rules for a standing instruction instead.`};
   return {enabled:false,reason:`${NAMES[client]} ${version||'(version unknown)'} on ${runtime} is not qualified for automatic recall (qualified: ${list}). Opt in with --recall-hook.`};
 }
 
@@ -70,7 +69,7 @@ export function serverFor(client,{endpoint,home,env,node,platform}){
   const where=locations(client,{home,env});
   if(client==='claude')return {type:'http',url:endpoint,headersHelper:commandLine(where.bridgeScript,where.stateFile,{node,env,platform,extra:' --print-headers'})};
   const bridge={command:node,args:[where.bridgeScript,'--state',where.stateFile]};
-  if(client==='copilot')return {type:'local',...bridge,tools:['*']};
+  if(client==='copilot')return {type:'stdio',...bridge,tools:['*']};
   return bridge;
 }
 
@@ -134,12 +133,31 @@ async function registerMuse(server,{apply,home,env,runImpl}){
   const current=await museEntry({home,env}),wanted={command:server.command,args:server.args};
   if(sameMuse(current,wanted))return {file:'Muse user settings (muse mcp add --user)',changed:false};
   if(!apply)return {file:'Muse user settings (muse mcp add --user)',changed:true,applied:false,replaces:Boolean(current)};
-  if(current){const r=await removeMuse({apply:true,home,env,runImpl});if(!r.changed)throw Error('Could not remove the old '+MCP_NAME.muse+' entry.');}
-  const r=await runImpl('muse',['mcp','add',MCP_NAME.muse,'--user','--',server.command,...server.args],{env});
-  if(r.code!==0)throw Error('muse mcp add failed: '+String(r.stderr||r.stdout).trim().slice(0,200));
-  const after=await museEntry({home,env});
-  if(!sameMuse(after,wanted))throw Error('Muse did not save the expected '+MCP_NAME.muse+' entry; review it with `muse mcp list`.');
-  return {file:'Muse user settings (muse mcp add --user)',changed:true,applied:true,replaced:Boolean(current)};
+  // Let Muse generate and validate the entry in a disposable profile. Its
+  // CLI can fail without changing the existing user settings or server entry.
+  const stage=await mkdtemp(join(os.tmpdir(),'hc-muse-mcp-'));
+  const stagedEnv={...env,XDG_CONFIG_HOME:stage};
+  let staged;
+  try{
+    const r=await runImpl('muse',['mcp','add',MCP_NAME.muse,'--user','--',server.command,...server.args],{env:stagedEnv});
+    if(r.code!==0)throw Error('muse mcp add failed: '+String(r.stderr||r.stdout).trim().slice(0,200));
+    staged=JSON.parse(await readFile(locations('muse',{home,env:stagedEnv}).hooksFile,'utf8'));
+  }finally{await rm(stage,{recursive:true,force:true});}
+  const entry=museServers(staged)[MCP_NAME.muse];
+  if(entry?.type!=='stdio'||!sameMuse(entry,wanted))throw Error('Muse did not generate the expected '+MCP_NAME.muse+' entry.');
+  const file=locations('muse',{home,env}).hooksFile;
+  const updated=await transact(file,text=>{
+    const data=text.trim()?JSON.parse(text):{};
+    if(!data||typeof data!=='object'||Array.isArray(data))throw Error('Muse settings must be a JSON object.');
+    if(!same(museServers(data)[MCP_NAME.muse]??null,current))throw Error('Muse MCP entry changed during setup.');
+    const field=data.mcpServers!==undefined?'mcpServers':data.mcp_servers!==undefined?'mcp_servers':
+      Object.hasOwn(staged,'mcp_servers')?'mcp_servers':'mcpServers';
+    if(data[field]!==undefined&&(!data[field]||typeof data[field]!=='object'||Array.isArray(data[field])))throw Error('Muse MCP servers must be a JSON object.');
+    data[field]={...data[field],[MCP_NAME.muse]:entry};
+    if(data.schema_version===undefined&&staged.schema_version!==undefined)data.schema_version=staged.schema_version;
+    return JSON.stringify(data,null,2)+'\n';
+  },{apply:true,createParents:true});
+  return {file,...updated,replaced:Boolean(current)};
 }
 async function removeMuse({apply,home=os.homedir(),env,runImpl}){
   const current=await museEntry({home,env});

@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 // HeurChain automatic recall hook (UserPromptSubmit, command handler) for a
 // self-hosted broker. Claude Code, Codex and Muse send hook_event_name
-// "UserPromptSubmit"; Copilot may send hookEventName or no name, so its
-// registration passes --event UserPromptSubmit.
+// "UserPromptSubmit".
 //
 // Canonical source: tools/setup/recall-hook.mjs. `node tools/setup/cli.mjs connect`
 // copies this file into ~/.heurchain/<client>/ and registers it with the client.
@@ -104,12 +103,8 @@ export function storedKey(variable, {platform = process.platform, home = homedir
   } catch { return ''; }
 }
 
-// Claude Code, Codex and Muse send hook_event_name "UserPromptSubmit"; Copilot
-// may send hookEventName or no name, so its registration passes --event.
-const PROMPT_EVENTS = new Set(['UserPromptSubmit', 'userPromptSubmitted']);
-export function isPromptEvent(event, assumed = '') {
-  const name = event && (event.hook_event_name ?? event.hookEventName);
-  return name === undefined ? PROMPT_EVENTS.has(assumed) : PROMPT_EVENTS.has(name);
+export function isPromptEvent(event) {
+  return (event?.hook_event_name ?? event?.hookEventName) === 'UserPromptSubmit';
 }
 
 // Only http(s) MCP endpoints; setup writes the broker's /mcp/sse URL here.
@@ -119,9 +114,9 @@ function endpointOf(state) {
   return url.href;
 }
 
-export async function recall(event, {state, env = process.env, fetchImpl = globalThis.fetch, readStored = storedKey, assumedEvent = ''} = {}) {
+export async function recall(event, {state, env = process.env, fetchImpl = globalThis.fetch, readStored = storedKey} = {}) {
   if (OFF_VALUES.has(String(env.HEURCHAIN_RECALL_HOOK || '').trim().toLowerCase()) || state.enabled === false) return null;
-  if (!event || !isPromptEvent(event, assumedEvent) || typeof event.prompt !== 'string' || !needsRecall(event.prompt)) return null;
+  if (!event || !isPromptEvent(event) || typeof event.prompt !== 'string' || !needsRecall(event.prompt)) return null;
   const key = env[state.variable] || readStored(state.variable);
   if (!key) return null; // Not configured in this process: no lookup, no evidence.
   const timeoutMs = Math.min(Math.max(Number(state.timeout_ms) || 2500, 250), 8000);
@@ -159,8 +154,7 @@ async function main() {
     const state = JSON.parse(readFileSync(process.argv[at + 1], 'utf8'));
     let raw = '';
     for await (const chunk of process.stdin) { raw += chunk; if (raw.length > MAX_STDIN) return; }
-    const ev = process.argv.indexOf('--event');
-    const output = await recall(JSON.parse(raw), {state, assumedEvent: ev > 0 ? process.argv[ev + 1] : ''});
+    const output = await recall(JSON.parse(raw), {state});
     if (output) process.stdout.write(JSON.stringify(output));
   } catch (error) {
     // Optional recall: any failure means "no evidence", never a blocked prompt.
