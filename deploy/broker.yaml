@@ -1,4 +1,4 @@
-# HeurChain broker 0.6.1-oss.1 configuration for the Compose stack.
+# HeurChain broker 0.6.9-oss.1 configuration for the Compose stack.
 #
 # The loader is STRICT: an unknown key is a startup error that names the key.
 # Environment-only settings: ADMIN_USER, ADMIN_PASS, QDRANT_URL, QDRANT_API_KEY,
@@ -8,6 +8,8 @@ server:
   bind: "0.0.0.0"          # inside the container; Compose publishes 127.0.0.1:8080
   port: "8080"
   timeout_seconds: 30
+  # Streaming vault export/import budget. Omitted = 1800 seconds.
+  # vault_export_timeout_seconds: 1800
 
 redis:
   addr: "redis:6379"
@@ -45,3 +47,14 @@ consolidation:
   promotion_threshold: -20.0
   decay_default: 0.1
   interval_seconds: 3600
+  # Rank-cut selector (leave demote_fraction at 0 for the absolute threshold).
+  # When enabled, a sweep never leaves fewer than this many active records.
+  # demote_fraction: 0.2
+  # demote_max_per_sweep: 1000
+  # demote_min_working_set: 100
+
+# Operator write fence for an index/Qdrant window. Background workers stay
+# stopped. Fenced REST mutations return 503 and MCP mutations return tool errors.
+# Reads, admin tenant and key management, and manual index drain stay available.
+# Omitted = off.
+# maintenance_mode: false

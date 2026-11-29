@@ -49,6 +49,9 @@ func (s *Server) handleCache(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 	if _, err := validateAPIKey(ctx, s.rdb, s.db, tenantID, apiKey); err != nil {
+		if writeAuthThrottled(w, err) {
+			return
+		}
 		jsonError(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -72,7 +75,9 @@ func (s *Server) handleCacheSet(w http.ResponseWriter, r *http.Request, tenantID
 		Value      string `json:"value"`
 		TTLSeconds int    `json:"ttl_seconds"`
 	}
-	if !decodeJSONBody(w, r, &req, 0) { return }
+	if !decodeJSONBody(w, r, &req, 0) {
+		return
+	}
 	if !validCacheKey.MatchString(req.Key) {
 		jsonError(w, "key must be 1–256 chars: [A-Za-z0-9._:-]", http.StatusBadRequest)
 		return

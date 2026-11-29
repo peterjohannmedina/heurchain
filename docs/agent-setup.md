@@ -4,12 +4,13 @@
 one pass:
 
 1. **MCP entry** for the client, so the model can call `heurchain_search`,
-   `heurchain_store` and the other broker tools.
+   `heurchain_store`, the Agent Space tools and the rest of the broker surface.
 2. **The `heurchain-memory` skill** ([skills/heurchain-memory/SKILL.md](../skills/heurchain-memory/SKILL.md)),
    standing guidance on when to search and what to save.
-3. **Automatic recall**, a `UserPromptSubmit` hook that searches the broker before
-   prompts that look like they depend on earlier work. It adds up to three labelled
-   excerpts to that prompt's first model request.
+3. **Automatic recall** where the client has a qualified prompt hook: a
+   `UserPromptSubmit` handler that searches the broker before prompts that look like
+   they depend on earlier work and adds up to three labelled excerpts to that prompt's
+   first model request.
 
 It needs Node 20 or later and nothing else (no `npm install`). It talks only to the
 broker URL you give it. There is no hosted account, browser sign-in or OAuth.
@@ -20,13 +21,17 @@ broker URL you give it. There is no hosted account, browser sign-in or OAuth.
 |---|---|---|---|
 | Claude Code CLI 2.1.329, Windows | `claude mcp add-json --scope user heurchain-local` (HTTP, key from a headers helper) | `~/.claude/skills/heurchain-memory/` | **On by default**: qualified on this broker build |
 | Codex CLI 0.170.0, Windows | `codex mcp add heurchain_local` (local stdio bridge) | `~/.agents/skills/heurchain-memory/` | **On by default** once you trust it in `/hooks`: qualified on this broker build |
-| Claude Code CLI / Codex CLI, any other version or on macOS, Linux, WSL | Same | Same | **Off by default, unverified.** Opt in with `--recall-hook` |
-| Codex app, Claude Desktop, Copilot in VS Code, Gemini CLI / Antigravity, Muse and other MCP clients | Not handled by setup. Configure Streamable HTTP manually ([below](#other-mcp-clients)) | Copy the skill file manually | **Unsupported**: no hook contract was qualified against this broker |
+| Copilot in VS Code | `~/.copilot/mcp-config.json` (local stdio bridge) | `~/.copilot/skills/heurchain-memory/` | MCP and skill only |
+| Antigravity CLI | `~/.gemini/config/mcp_config.json` (local stdio bridge) | `~/.gemini/skills/heurchain-memory/` | **Not available**; opt in to `--memory-rules` for a marked block in `~/.gemini/GEMINI.md` |
+| Muse Code | Muse user settings through `muse mcp add --user` (local stdio bridge) | `~/.config/muse/skills/heurchain-memory/` | **Opt-in** with `--recall-hook`: Muse user settings |
+| Claude Code / Codex CLI, any other version or on macOS, Linux, WSL | Same | Same | **Off by default, unverified.** Opt in with `--recall-hook` |
+| Codex app, Claude Desktop, Gemini CLI and other MCP clients | Not handled by setup. Configure Streamable HTTP manually ([below](#other-mcp-clients)) | Copy the skill file manually | **Unsupported** |
 
 "Qualified" means the exact client build passed `tools/setup/native-check.mjs`
-against a local 0.6.1-oss.1 broker ([results](#qualification)). Hook delivery has
+against a local broker from this repository ([results](#qualification)). Hook delivery has
 changed between client releases before, so other builds stay opt-in until they pass
 the same check. The list lives in `QUALIFIED` in `tools/setup/clients.mjs`.
+Muse offers an opt-in hook. Copilot and Antigravity CLI use the memory skill with MCP.
 
 ## One local flow
 
@@ -39,11 +44,13 @@ node tools/setup/cli.mjs connect --client claude --tenant <tenant_id>           
 node tools/setup/cli.mjs connect --client claude --tenant <tenant_id> --apply
 ```
 
-Use `--client codex` for Codex CLI, and `--url https://memory.example.internal` when
-the broker is not at `http://127.0.0.1:8080`. Plain `http` is accepted only for
-loopback; use the TLS proxy from [install.md](install.md#exposing-it-beyond-localhost)
-otherwise. `--key-stdin` reads the key from one line on stdin instead of the
-environment.
+Use `--client codex`, `--client copilot`, `--client antigravity` or `--client muse`.
+For Antigravity CLI, add `--memory-rules` to install the standing rule. For Muse,
+add `--recall-hook` to enable its opt-in prompt hook. Use
+`--url https://memory.example.internal` when the broker is not at
+`http://127.0.0.1:8080`. Plain `http` is accepted only for loopback; use the TLS proxy
+from [install.md](install.md#exposing-it-beyond-localhost) otherwise. `--key-stdin`
+reads the key from one line on stdin instead of the environment.
 
 Before it changes anything, `connect` verifies the broker: `GET /health`, then MCP
 `initialize` and `tools/list` with your key and tenant, requiring `heurchain_search`
@@ -56,15 +63,22 @@ Then restart the client and review what was added:
 - **Codex CLI:** `/mcp` lists `heurchain_local`. Open `/hooks` and **trust**
   *HeurChain memory recall*. Codex does not run a new or changed hook until you do,
   and setup never writes trust state for you.
+- **Copilot in VS Code:** open the MCP server list and check `heurchain-local`.
+- **Antigravity CLI:** check `heurchain-local` in `/mcp` and `heurchain-memory` in `/skills`.
+  The optional rule is a marked block in `~/.gemini/GEMINI.md`. For manual skill
+  installation in the Antigravity App, Google documents `~/.gemini/config/skills/`.
+  [Antigravity skill locations](https://antigravity.google/docs/skills)
+- **Muse Code:** start a new session and check the HeurChain server and hooks in Muse
+  settings or with `muse mcp list` / `muse hooks`.
 
 ### Where things go
 
 | What | Where |
 |---|---|
-| API key | Windows: user environment variable `HEURCHAIN_LOCAL_<CLIENT>_KEY` (HKCU\Environment). macOS/Linux: `~/.heurchain/credentials.env`, mode 0600. Never in a client config, the state file or setup output |
-| Bridge / headers helper, hook runtime, secret-free state | `~/.heurchain/local/<client>/` (`heurchain-mcp-bridge.mjs`, `heurchain-recall-hook.mjs`, `client.json`) |
-| Hook registration | Claude Code: `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR`). Codex: `$CODEX_HOME/hooks.json` |
-| MCP entry | Written by the client's own `mcp add` command |
+| API key | Private per-connection file under `~/.heurchain/keys/` (mode 0600 on POSIX). Client configuration contains only the reference. |
+| Bridge / headers helper, hook runtime, secret-free state | `~/.heurchain/local/<client>/` (`heurchain-mcp-bridge.mjs`, `heurchain-recall-hook.mjs`, `client.json`). Claude uses `active.json` for recall and a per-connection `client.json` for its HTTP headers helper. |
+| Hook registration | Claude Code: `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR`). Codex: `$CODEX_HOME/hooks.json`. Muse: Muse user settings |
+| MCP entry | Claude Code: merged into its user MCP configuration. Codex: generated in a disposable profile and applied to its user configuration. Muse: generated by the Muse CLI and merged into user settings. Copilot and Antigravity CLI: merged under `heurchain-local` in the client's JSON file |
 
 Self-hosted files live under `~/.heurchain/local/`, apart from a hosted HeurChain
 setup in `~/.heurchain/<client>/`. The two never replace each other's hook. Both
@@ -74,17 +88,21 @@ use the same skill path. Setup replaces an existing `heurchain-memory` skill the
 ### Repeat setup, upgrade and uninstall
 
 - **Repeat:** running `connect --apply` again with the same inputs changes nothing.
-  The key can be left out on a repeat run; the stored one is reused.
-- **Upgrade:** after `git pull`, run `connect --apply` again. Changed runtimes and a
-  changed hook command are replaced in place. Our hook entry is never duplicated,
-  and a changed MCP entry is removed and re-added. Codex asks you to trust the
-  updated hook again.
-- **Uninstall:** `node tools/setup/cli.mjs uninstall --client claude --apply` removes
-  the MCP entry, the hook registration, the copied files and the stored key
-  (`--keep-key` keeps it). The skill is removed only if it is unchanged. Then revoke
-  the key on the broker (`DELETE /admin/tenants/{id}/keys/{key_id}`) if it is no
-  longer used.
-- `node tools/setup/cli.mjs status --client claude` shows what is installed, and
+  Repeat setup can reuse the stored key for the same broker URL and tenant. To change
+  either value, supply the key explicitly. Setup verifies a staged key before activating
+  the new connection. Previous keys remain available for configuration rollback and
+  are removed on uninstall unless you pass `--keep-key`.
+- **Upgrade:** after upgrading the broker or this repository, run `connect --apply`
+  again. Changed runtimes and a changed hook command are replaced in place. Our hook
+  entry is never duplicated, and a changed MCP entry is replaced. An explicit
+  `--recall-hook` or `--no-recall-hook` choice is saved. Carry the flag forward once if
+  you made the choice with an older setup. Codex asks you to trust the updated hook again.
+- **Uninstall:** `node tools/setup/cli.mjs uninstall --client <client> --apply` removes
+  the MCP entry, the hook registration, the copied files, the optional Antigravity
+  memory rule and the stored key (`--keep-key` keeps the key and its broker binding). The skill is removed only if
+  it is unchanged. Then revoke the key on the broker
+  (`DELETE /admin/tenants/{id}/keys/{key_id}`) if it is no longer used.
+- `node tools/setup/cli.mjs status --client <client>` shows what is installed, and
   whether a key is stored (by name only).
 
 Every file change is a dry run without `--apply`. Each applied change works like
@@ -99,10 +117,10 @@ this:
 
 `node tools/setup/cli.mjs rollback --file FILE --backup BACKUP` restores a backup.
 Unrelated hooks (including other `UserPromptSubmit` hooks) and settings are kept as
-they are, and a file with nothing to change is left byte-identical. MCP entries are
-added and removed only through the client's own `mcp add` / `mcp remove` command,
-by name, so other MCP servers stay in place. After adding, setup reads the entry
-back through the client and stops if it is not exactly what was requested.
+they are, and a file with nothing to change is left byte-identical. For Muse, setup
+validates the CLI-generated entry in a disposable profile before replacing the existing
+entry. For Copilot and Antigravity CLI, setup merges the `heurchain-local` entry and
+keeps every other server and top-level setting.
 
 ## Automatic recall
 
@@ -120,15 +138,17 @@ exits 0 and never blocks a prompt.
 | Switch | Effect |
 |---|---|
 | `HEURCHAIN_RECALL_HOOK=off` in the client's environment | No lookups for that client process and its sessions |
-| `"enabled": false` in `~/.heurchain/local/<client>/client.json` | No lookups, hook stays registered |
+| `"enabled": false` in client state (`active.json` for Claude Code, `client.json` for other clients) | No lookups, hook stays registered |
 | `connect --no-recall-hook --apply` | Unregisters an existing HeurChain recall hook from this setup and removes its runtime. MCP and skill stay |
 | `uninstall --apply` | Removes everything setup added |
 
-**Credential.** The 0.6.1-oss.1 broker has no read-only API keys. A key can read and
-write in its tenant, and `POST /admin/tenants` issues one key per tenant. Recall
-therefore uses the same tenant key as the client's MCP entry. The hook only ever
-sends `tools/call heurchain_search`. A separate read-only recall credential is
-**not available** on this edition.
+**Credential.** The 0.6.9-oss.1 broker has no read-only API keys for ordinary
+tenants. A tenant key can read and write in its tenant, and `POST /admin/tenants`
+issues one key per tenant. Recall therefore uses the same tenant key as the client's
+MCP entry. The hook only ever sends `tools/call heurchain_search`. A separate
+read-only recall credential is **not available** on this edition. A database key
+whose `api_keys.role` is `mcp-client-read` is capped to reader in Agent Space and
+sees only read-only MCP tools, but setup does not mint one.
 
 **Relevance.** The gate is a fixed keyword rule (rollout, release, migration,
 incident, "we agreed", "last time", …). It misses some prompts that need memory and
@@ -144,9 +164,9 @@ decision guided by the skill.
 
 Any client that supports Streamable HTTP with custom headers can connect directly:
 URL `http://127.0.0.1:8080/mcp/sse`, headers `X-HeurChain-API-Key` and
-`X-HeurChain-Tenant`, supplied through the client's own secret mechanism. Setup does
-not write configuration for these clients, and automatic recall is not offered for
-them.
+`X-HeurChain-Tenant`, supplied through the client's own secret mechanism. Setup
+does not write configuration for these clients, and automatic recall is not offered
+for them.
 
 ## Qualification
 
@@ -165,39 +185,29 @@ Each case does the following:
 - Sends the bridge and hook through a loopback proxy in front of the real broker,
   which counts hook lookups.
 
-On Windows, Codex cases briefly store the synthetic key as the
-`HEURCHAIN_LOCAL_CODEX_KEY` user variable, because Codex does not pass environment
-variables to stdio MCP servers. They refuse to run if that variable already exists,
-and remove it afterwards.
+The current harness stores the synthetic key in the disposable profile. The Windows
+receipt below was recorded with the earlier environment-variable store.
 
 Results on 2026-11-20 (Windows 11 Pro 10.0.26200 x64, Node 24.18.1, broker
 0.6.1-oss.1 from this repository's Compose file; receipt:
 [native-receipts.json](qualification/agent-setup-20261120/native-receipts.json)):
 
-| Client | Case | Hook lookups | Fact in first model request | HeurChain tools in first request | Answer used the fact | Result |
-|---|---|---:|---|---:|---|---|
-| Claude Code 2.1.329 | Prompt that depends on a stored decision | 1 | yes | 24 | yes | pass |
-| Claude Code 2.1.329 | "Alphabetize these words…" | 0 | no | 24 | no | pass |
-| Claude Code 2.1.329 | Broker answers the hook with 503 | 1 | no | 24 | no | pass |
-| Claude Code 2.1.329 | `connect --no-recall-hook` after a default install | 0 | no | 24 | no | pass |
-| Claude Code 2.1.329 | `HEURCHAIN_RECALL_HOOK=off` | 0 | no | 24 | no | pass |
-| Claude Code 2.1.329 | Older runtime + stale hook command, then `connect` again | 1 | yes | 24 | yes | pass |
-| Claude Code 2.1.329 | Model calls `heurchain_search` over the MCP entry | 0 | no | 24 | yes | pass |
-| Codex CLI 0.170.0 | Prompt that depends on a stored decision | 1 | yes | 24 | yes | pass |
-| Codex CLI 0.170.0 | "Alphabetize these words…" | 0 | no | 24 | no | pass |
-| Codex CLI 0.170.0 | Broker answers the hook with 503 | 1 | no | 24 | no | pass |
-| Codex CLI 0.170.0 | Hook installed but not trusted in `/hooks` | 0 | no | 24 | no | pass |
-| Codex CLI 0.170.0 | `connect --no-recall-hook` after a default install | 0 | no | 24 | no | pass |
+| Client | Case | Hook lookups | Fact in first model request | Result |
+|---|---|---:|---|---|
+| Claude Code 2.1.329 | Prompt that depends on a stored decision | 1 | yes | pass |
+| Claude Code 2.1.329 | "Alphabetize these words…" | 0 | no | pass |
+| Claude Code 2.1.329 | Broker answers the hook with 503 | 1 | no | pass |
+| Claude Code 2.1.329 | `connect --no-recall-hook` after a default install | 0 | no | pass |
+| Codex CLI 0.170.0 | Prompt that depends on a stored decision | 1 | yes | pass |
+| Codex CLI 0.170.0 | "Alphabetize these words…" | 0 | no | pass |
+| Codex CLI 0.170.0 | Broker answers the hook with 503 | 1 | no | pass |
 
 Every case also checked that unrelated settings and hooks in the profile were kept.
-Claude Code additionally listed `heurchain-local … Connected` in `claude mcp list`
-(headers helper path). In the upgrade case the runtime was replaced, the hook was
-registered exactly once, and the stale command was gone. Codex reached the broker
-through the stdio bridge (`initialize`, `tools/list`) with the key read from the
-Windows user environment. A separate disposable run showed that an unrelated Claude
-Code MCP server survives `connect`, a repeat `connect` (no changes, stored key
-reused) and `uninstall`.
+A separate disposable run showed that an unrelated Claude Code MCP server survives
+`connect`, a repeat `connect` (no changes, stored key reused) and `uninstall`.
 
-Not verified: macOS, Linux and WSL execution, the Codex app, any other client
-build, and a real model provider. The stand-in shows what reaches the first model
-request, not how a model uses it.
+The hook receipt covers the Windows builds listed above and uses a stand-in model provider.
+The stand-in shows what reaches the first model request, not how a model uses it.
+The 2026-11-20 receipt predates broker 0.6.9-oss.1; the hook's MCP tool contract
+(`tools/call heurchain_search`) is unchanged, but re-run the check against a
+disposable 0.6.9-oss.1 broker before relying on a new client build.

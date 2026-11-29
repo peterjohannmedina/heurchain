@@ -101,17 +101,19 @@ func provisionTenant(ctx context.Context, db *sql.DB, pr ProvisionRequest) (tena
 // callers can map it to 404 without string-matching the message.
 var errKeyNotFound = errors.New("api key not found")
 
-// revokeKey marks an api_key as revoked and calls revokeAuthCache.
-func revokeKey(ctx context.Context, db *sql.DB, rdb *redis.Client, keyID int64, rawKey string) error {
+// revokeKey marks one of tenantID's api_keys as revoked and calls
+// revokeAuthCache. The key must belong to tenantID: a key ID that exists under
+// another tenant is reported as not found rather than revoked.
+func revokeKey(ctx context.Context, db *sql.DB, rdb *redis.Client, tenantID string, keyID int64, rawKey string) error {
 	// Read the owning tenant BEFORE the update so the auth-cache epoch can be
 	// bumped even when the caller did not supply the raw key.
 	//
 	// A missing key ID is an error, not a no-op: reporting {"revoked": true}
 	// for a key that never existed hides typo'd IDs and would let an operator
 	// believe a credential was killed when nothing happened.
-	var tenantID string
+	var owner string
 	err := db.QueryRowContext(ctx,
-		`SELECT tenant_id FROM api_keys WHERE id = ?`, keyID).Scan(&tenantID)
+		`SELECT tenant_id FROM api_keys WHERE id = ? AND tenant_id = ?`, keyID, tenantID).Scan(&owner)
 	if err == sql.ErrNoRows {
 		return fmt.Errorf("%w: id %d", errKeyNotFound, keyID)
 	}
@@ -120,8 +122,8 @@ func revokeKey(ctx context.Context, db *sql.DB, rdb *redis.Client, keyID int64, 
 	}
 
 	res, err := db.ExecContext(ctx,
-		`UPDATE api_keys SET revoked_at = CURRENT_TIMESTAMP WHERE id = ?`,
-		keyID,
+		`UPDATE api_keys SET revoked_at = CURRENT_TIMESTAMP WHERE id = ? AND tenant_id = ?`,
+		keyID, tenantID,
 	)
 	if err != nil {
 		return fmt.Errorf("revoke key: %w", err)
@@ -248,6 +250,11 @@ func (s *Server) rpmGuard(next http.HandlerFunc) http.HandlerFunc {
 		if _, err := validateAPIKey(r.Context(), s.rdb, s.db, tenantID, apiKey); err != nil {
 			if errors.Is(err, errUnauthorized) {
 				jsonError(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			if errors.Is(err, errAuthThrottled) {
+				w.Header().Set("Retry-After", "5")
+				jsonError(w, err.Error(), http.StatusTooManyRequests)
 				return
 			}
 			next(w, r) // backend trouble — let the handler decide
@@ -398,6 +405,11 @@ func (s *Server) handleAdminRevokeKey(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, "invalid path", http.StatusBadRequest)
 		return
 	}
+	tenantID := parts[2]
+	if tenantID == "" || !validID.MatchString(tenantID) {
+		jsonError(w, "invalid tenant id", http.StatusBadRequest)
+		return
+	}
 	keyID, err := strconv.ParseInt(parts[4], 10, 64)
 	if err != nil {
 		jsonError(w, "invalid key id", http.StatusBadRequest)
@@ -412,7 +424,7 @@ func (s *Server) handleAdminRevokeKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := revokeKey(r.Context(), s.db, s.rdb, keyID, req.RawKey); err != nil {
+	if err := revokeKey(r.Context(), s.db, s.rdb, tenantID, keyID, req.RawKey); err != nil {
 		// An unknown key ID is a client error, not a server fault.
 		if errors.Is(err, errKeyNotFound) {
 			jsonError(w, err.Error(), http.StatusNotFound)

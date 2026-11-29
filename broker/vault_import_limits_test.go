@@ -228,7 +228,7 @@ func realMaxBytesError(t *testing.T) error {
 // error, and the handler answers 413 for it. The second case pins the other
 // direction — a plain read failure must stay a 400, not become a 413.
 func TestHandleVaultImportAnswers413ForOversizeUpload(t *testing.T) {
-	s := newExportTestServer(t)
+	s := newRecallFixture(t).s
 	t.Setenv("ADMIN_USER", "admin")
 	t.Setenv("ADMIN_PASS", "hunter2")
 
@@ -250,5 +250,20 @@ func TestHandleVaultImportAnswers413ForOversizeUpload(t *testing.T) {
 				t.Fatalf("status = %d, want %d (body: %s)", rec.Code, tc.want, rec.Body.String())
 			}
 		})
+	}
+}
+
+func TestVaultImportRejectsUnknownTenantBeforeReading(t *testing.T) {
+	s := newRecallFixture(t).s
+	t.Setenv("ADMIN_USER", "admin")
+	t.Setenv("ADMIN_PASS", "fixture-password")
+	body := bytes.NewReader([]byte("ordinary fixture body"))
+	size := body.Len()
+	req := httptest.NewRequest(http.MethodPost, "/admin/vault/import?tenant_id=unknown-tenant", body)
+	req.SetBasicAuth("admin", "fixture-password")
+	rec := httptest.NewRecorder()
+	brokerRoutes(s).ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "unknown tenant") || body.Len() != size {
+		t.Fatalf("status=%d body=%s remaining=%d", rec.Code, rec.Body, body.Len())
 	}
 }

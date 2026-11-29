@@ -179,6 +179,9 @@ func (s *Server) handleAgentSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, kerr := validateAPIKey(r.Context(), s.rdb, s.db, tenantID, apiKey); kerr != nil {
+		if writeAuthThrottled(w, kerr) {
+			return
+		}
 		jsonError(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}

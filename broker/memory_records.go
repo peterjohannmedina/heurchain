@@ -59,6 +59,19 @@ type memoryWriteReceipt struct {
 	Changed  bool  `json:"changed"`
 }
 
+// memoryWriteUnconfirmed carries the unique revision marker sent with a
+// write whose acknowledgement could not be decoded. A script/runtime error
+// may also follow a Redis mutation, so only an explicit rejection is final.
+type memoryWriteUnconfirmed struct {
+	cause         error
+	indexRevision string
+}
+
+func (e *memoryWriteUnconfirmed) Error() string {
+	return "memory write acknowledgement unconfirmed: " + e.cause.Error()
+}
+func (e *memoryWriteUnconfirmed) Unwrap() error { return e.cause }
+
 // storeMemoryFields atomically checks the revision, retains the previous
 // content, and replaces the current record. Every ordinary store/import uses
 // this boundary, including clients that predate the lifecycle tools.
@@ -68,7 +81,8 @@ func storeMemoryFields(ctx context.Context, rdb *redis.Client, tenant string, sv
 	fields["agent_id"] = sv.AgentID
 	fields["text"] = sv.Text
 	fields["record_kind"] = sv.RecordKind
-	fields["index_revision"] = uuid.NewString()
+	indexRevision := uuid.NewString()
+	fields["index_revision"] = indexRevision
 	tags, _ := json.Marshal(sv.Tags)
 	fields["tags"] = string(tags)
 	expected := int64(-1) // legacy stores retain upsert semantics, with revisions
@@ -80,6 +94,12 @@ func storeMemoryFields(ctx context.Context, rdb *redis.Client, tenant string, sv
 		args = append(args, k, v)
 	}
 	const script = `
+local function completeOperation(marker, operation)
+  redis.call('SADD', KEYS[3], ARGV[1])
+  redis.call('ZADD', KEYS[6], ARGV[5], ARGV[6])
+  -- Lua runtime errors do not roll back prior calls. Stamp completion last.
+  redis.call('HSET', KEYS[1], marker, operation)
+end
 if redis.call('EXISTS', KEYS[5]) == 1 then return {-2, 0} end
 local old = redis.call('HGETALL', KEYS[1])
 if #old == 0 then old = redis.call('HGETALL', KEYS[2]) end
@@ -87,20 +107,31 @@ local previous = {}
 for i = 1, #old, 2 do previous[old[i]] = old[i+1] end
 local revision = tonumber(previous.revision or '1')
 if #old == 0 then revision = 0 end
-if tonumber(ARGV[2]) >= 0 and tonumber(ARGV[2]) ~= revision then return {-1, revision} end
 local incoming = {}
 for i = 7, #ARGV, 2 do incoming[ARGV[i]] = ARGV[i+1] end
+local active = redis.call('EXISTS', KEYS[1]) == 1
+-- A retry of this exact operation can finish a partially applied write
+-- without changing its revision or saving a second history entry.
+if active and previous.index_revision == incoming.index_revision then
+  completeOperation('completed_index_revision', incoming.index_revision)
+  return {revision, 1}
+end
+if tonumber(ARGV[2]) >= 0 and tonumber(ARGV[2]) ~= revision then return {-1, revision} end
 if previous.record_kind == 'checkpoint' and (incoming.record_kind ~= 'checkpoint' or previous.text ~= incoming.text or previous.agent_id ~= incoming.agent_id) then return {-3, revision} end
 local same = #old > 0
-for _, k in ipairs({'text','agent_id','tags','metadata','namespace','embedding_model','embedding'}) do
+-- A missing legacy record_kind and the empty ordinary kind are equivalent.
+for _, k in ipairs({'text','agent_id','tags','metadata','namespace','embedding_model','embedding','record_kind'}) do
   if (previous[k] or '') ~= (incoming[k] or '') then same = false end
 end
-if same and redis.call('EXISTS', KEYS[1]) == 1 then
-  redis.call('ZADD', KEYS[6], ARGV[5], ARGV[6])
+if same and active then
+  -- Repair membership and queue projection without replacing the content or
+  -- certifying an earlier write whose completion was unknown.
+  completeOperation('completed_replay_revision', incoming.index_revision)
   return {revision, 0}
 end
 if #old > 0 then
   previous.embedding = nil
+  if previous.access_count then incoming.access_count = previous.access_count end
   previous.access_count = nil
   previous.revision = tostring(revision)
   redis.call('LPUSH', KEYS[4], cjson.encode(previous))
@@ -121,12 +152,17 @@ local data = {}
 for k, v in pairs(incoming) do table.insert(data, k); table.insert(data, v) end
 redis.call('DEL', KEYS[1], KEYS[2])
 redis.call('HSET', KEYS[1], unpack(data))
-redis.call('SADD', KEYS[3], ARGV[1])
-redis.call('ZADD', KEYS[6], ARGV[5], ARGV[6])
+completeOperation('completed_index_revision', incoming.index_revision)
 return {revision + 1, 1}`
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%w: %w", errMemoryWriteNotStarted, err)
+	}
 	result, err := redis.NewScript(script).Run(ctx, rdb, []string{vecKey(tenant, sv.ID), memoryVaultKey(tenant, sv.ID), vecSetKey(tenant), memoryVersionsKey(tenant, sv.ID), memoryTombstoneKey(tenant, sv.ID), semanticPendingKey}, args...).Int64Slice()
 	if err != nil {
-		return fmt.Errorf("store memory revision: %w", err)
+		return &memoryWriteUnconfirmed{cause: err, indexRevision: indexRevision}
+	}
+	if len(result) != 2 {
+		return &memoryWriteUnconfirmed{cause: fmt.Errorf("unexpected write receipt length %d", len(result)), indexRevision: indexRevision}
 	}
 	if result[0] == -2 {
 		return errMemoryForgotten
@@ -137,11 +173,40 @@ return {revision + 1, 1}`
 	if result[0] == -3 {
 		return errCheckpointImmutable
 	}
+	if result[0] <= 0 || (result[1] != 0 && result[1] != 1) {
+		return &memoryWriteUnconfirmed{cause: errors.New("unexpected write receipt"), indexRevision: indexRevision}
+	}
 	if sv.Receipt != nil {
 		sv.Receipt.Revision, sv.Receipt.Changed = result[0], result[1] == 1
 	}
 	return nil
 }
+
+// Check identity, completion and lifecycle in one Redis snapshot. The
+// completion marker certifies that work was enqueued, even if a worker has
+// already consumed the outbox entry. A dual-tier record may be mid-rehydrate.
+var completedMemoryWrite = redis.NewScript(`
+if redis.call('EXISTS', KEYS[4]) == 1 then return 'unconfirmed' end
+local live = redis.call('EXISTS', KEYS[1]) == 1
+local archived = redis.call('EXISTS', KEYS[2]) == 1
+local member = redis.call('SISMEMBER', KEYS[3], ARGV[1]) == 1
+local key, status
+if live and member and not archived then
+  key, status = KEYS[1], 'active'
+elseif archived and not live and not member then
+  key, status = KEYS[2], 'archived'
+else
+  return 'unconfirmed'
+end
+if redis.call('HGET', key, 'index_revision') == ARGV[2] and
+   redis.call('HGET', key, 'completed_index_revision') == ARGV[2] then
+  return status .. '-write'
+end
+if redis.call('HGET', key, 'completed_replay_revision') == ARGV[2] then
+  return status .. '-replay'
+end
+return 'unconfirmed'
+`)
 
 type memoryRecord struct {
 	ID           string          `json:"id"`

@@ -5,14 +5,14 @@ import assert from 'node:assert/strict';
 import {mkdtemp,mkdir,writeFile,readFile,readdir,rm} from 'node:fs/promises';
 import {existsSync} from 'node:fs';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {dirname,join} from 'node:path';
 import {needsRecall,redact,queryFor,recall,formatContext} from './recall-hook.mjs';
-import {headersFor,forward} from './mcp-bridge.mjs';
-import {mergeHooks,validateHooks,hookEntries,commandLine,installPieces,removePieces,locations,clientState,bundled} from './install.mjs';
+import {headersFor,forward,storedKey} from './mcp-bridge.mjs';
+import {mergeHooks,validateHooks,hookEntries,commandLine,installPieces,removePieces,locations,connectionStateFile,clientState,bundled,mergeRulesBlock,memoryRulesBlock} from './install.mjs';
 import {transact,rollback} from './configure.mjs';
-import {recallDefault,registerMcp} from './clients.mjs';
-import {parse,endpointFor} from './cli.mjs';
-import {persistKey,removeKey,hasKey} from './credentials.mjs';
+import {recallDefault,registerMcp,removeMcp,serverFor,mergeMcpJson} from './clients.mjs';
+import {parse,endpointFor,recallChoice,main} from './cli.mjs';
+import {persistKey,removeKey,hasKey,connectionReferences} from './credentials.mjs';
 
 const KEY='hc_'+'a'.repeat(32),TENANT='00000000-0000-4000-8000-000000000001';
 const profile=async()=>{const home=await mkdtemp(join(tmpdir(),'hc-setup-test-'));return {home,env:{PATH:process.env.PATH,CODEX_HOME:join(home,'.codex')}};};
@@ -124,7 +124,7 @@ test('install, repeat, opt-out and uninstall on a disposable profile', async () 
     const preview=await installPieces({...args,recallHook:true});
     assert.ok(preview.results.every(r=>!r.applied));assert.equal(existsSync(where.hookScript),false,'dry run writes nothing');
     const first=await installPieces({...args,recallHook:true,apply:true});
-    assert.equal(first.recall_hook.version,'1.3.0-oss.1');
+    assert.equal(first.recall_hook.version,'1.3.0-oss.2');
     const settings=JSON.parse(await readFile(where.hooksFile,'utf8'));
     assert.deepEqual(settings.permissions,unrelated.permissions);assert.equal(settings.hooks.UserPromptSubmit.length,2);
     assert.ok(!(await readFile(where.stateFile,'utf8')).includes('hc_'),'state is secret-free');
@@ -158,23 +158,45 @@ test('recall defaults: on only for qualified builds and runtimes', () => {
   assert.equal(recallDefault('codex',null,'windows').enabled,false);
 });
 
-test('MCP registration: identical entry is a no-op, a changed one is replaced', async () => {
-  const calls=[];const server={command:node,args:['/b','--state','/s']};
-  let current={command:node,args:['/old']};
-  const runImpl=async(name,args)=>{calls.push(args.slice(0,2).join(' '));
-    if(args[1]==='get')return current?{code:0,stdout:JSON.stringify({transport:{type:'stdio',...current}})}:{code:1,stdout:''};
-    if(args[1]==='remove'){current=null;return {code:0};}
-    if(args[1]==='add'){current={command:args[4],args:args.slice(5)};return {code:0};}
-    return {code:1};};
-  const r=await registerMcp('codex',server,{apply:true,env:{},runImpl});
-  assert.equal(r.replaced,true);assert.deepEqual(current,server);
-  calls.length=0;
-  assert.equal((await registerMcp('codex',server,{apply:true,env:{},runImpl})).changed,false);
-  assert.deepEqual(calls,['mcp get']);
+test('Codex stages a native MCP update and preserves settings on failure', async () => {
+  const {home,env}=await profile();
+  try{
+    await mkdir(env.CODEX_HOME);
+    const file=join(env.CODEX_HOME,'config.toml'),original='[unrelated]\nkeep = true\n';
+    await writeFile(file,original);
+    const server={command:node,args:['/b','--state','/s']};
+    let mode='fail';
+    const runImpl=async(name,args,{env:cliEnv})=>{
+      const staged=cliEnv.CODEX_HOME!==env.CODEX_HOME;
+      const target=join(cliEnv.CODEX_HOME,'config.toml');
+      const text=await readFile(target,'utf8');
+      if(args[1]==='add'){
+        assert.ok(staged);
+        await writeFile(target,text+'# changed staged config\n');
+        return {code:mode==='fail'?1:0};
+      }
+      assert.equal(args[1],'get');
+      const entry=text===original||mode==='invalid'?{command:node,args:['/old']}:server;
+      return {code:0,stdout:JSON.stringify({transport:{type:'stdio',...entry}})};
+    };
+    const opts={apply:true,home,env,runImpl};
+    await assert.rejects(registerMcp('codex',server,opts),/mcp add failed/);
+    assert.equal(await readFile(file,'utf8'),original);
+    mode='invalid';
+    await assert.rejects(registerMcp('codex',server,opts),/expected MCP entry/);
+    assert.equal(await readFile(file,'utf8'),original);
+    mode='valid';
+    assert.equal((await registerMcp('codex',server,opts)).replaced,true);
+    assert.equal(await readFile(file,'utf8'),original+'# changed staged config\n');
+    assert.equal((await registerMcp('codex',server,opts)).changed,false);
+  }finally{await rm(home,{recursive:true,force:true});}
 });
 
 test('CLI arguments: strict options and safe URLs', () => {
-  assert.throws(()=>parse(['connect','--client','muse']),/claude .* or codex/);
+  assert.throws(()=>parse(['connect','--client','nope']),/claude, codex, copilot/);
+  assert.throws(()=>parse(['connect','--client','antigravity','--recall-hook']),/no qualified recall hook/);
+  assert.throws(()=>parse(['connect','--client','copilot','--recall-hook']),/Automatic recall is unavailable/);
+  assert.throws(()=>parse(['connect','--client','claude','--memory-rules']),/only for Antigravity/);
   assert.throws(()=>parse(['connect','--recall-hook','--no-recall-hook']),/not both/);
   assert.throws(()=>parse(['connect','--key','x']),/Unknown/);
   assert.equal(endpointFor('http://127.0.0.1:8080/').endpoint,'http://127.0.0.1:8080/mcp/sse');
@@ -197,7 +219,7 @@ test('key storage on POSIX: private file, presence check, removal', async () => 
 
 test('the copied runtimes contain no hosted endpoint', async () => {
   for(const text of [await bundled.hook(),await bundled.bridge()])assert.doesNotMatch(text,/api\.heurchain\.com|hc_client_/);
-  const files=await readdir(new URL('./templates/',import.meta.url));assert.deepEqual(files.sort(),['recall-hook.claude.json','recall-hook.codex.json']);
+  const files=await readdir(new URL('./templates/',import.meta.url));assert.deepEqual(files.sort(),['recall-hook.claude.json','recall-hook.codex.json','recall-hook.muse.json']);
 });
 
 test('a linked parent folder is refused; a linked ancestor is fine', async () => {
@@ -210,5 +232,245 @@ test('a linked parent folder is refused; a linked ancestor is fine', async () =>
     assert.equal((await transact(join(home,'link','sub','settings.json'),()=>'{}\n',{apply:true})).applied,true);
     // Immediate parent is a link: refused.
     await assert.rejects(transact(join(home,'link','settings.json'),()=>'{}\n',{apply:true}),/Symlinked parent/);
+  }finally{await rm(home,{recursive:true,force:true});}
+});
+
+test('Copilot: portable MCP and skill preserve an existing hook file', async () => {
+  const {home,env}=await profile();
+  try{
+    const where=locations('copilot',{home,env});
+    await mkdir(join(home,'.copilot'),{recursive:true});
+    await writeFile(where.mcpFile,JSON.stringify({mcpServers:{other:{command:'other-server'}}},null,2)+'\n');
+    const server=serverFor('copilot',{endpoint:'http://127.0.0.1:8080/mcp/sse',home,env,node,platform:'linux'});
+    assert.equal(server.type,'stdio');assert.deepEqual(server.tools,['*']);
+    await registerMcp('copilot',server,{apply:true,home,env});
+    let mcp=JSON.parse(await readFile(where.mcpFile,'utf8'));
+    assert.deepEqual(mcp.mcpServers.other,{command:'other-server'});
+    assert.equal(mcp.mcpServers['heurchain-local'].command,node);
+    assert.equal((await registerMcp('copilot',server,{apply:true,home,env})).changed,false);
+    const args={client:'copilot',state:state('copilot'),home,env,node,platform:'linux'};
+    const hooksFile=join(home,'.copilot','hooks','heurchain.json');
+    const edited='{"version":1,"hooks":{"userPromptSubmitted":[{"command":"echo user hook"}]}}\n';
+    await mkdir(dirname(hooksFile),{recursive:true});
+    await writeFile(hooksFile,edited);
+    await assert.rejects(installPieces({...args,recallHook:true,apply:true}),/Automatic recall is not supported/);
+    assert.equal(existsSync(where.stateFile),false);
+    await installPieces({...args,recallHook:false,apply:true});
+    assert.ok(existsSync(where.skillFile));
+    assert.equal(existsSync(where.hookScript),false);
+    assert.equal(await readFile(hooksFile,'utf8'),edited);
+    await removePieces({client:'copilot',home,env,apply:true});
+    assert.equal(await readFile(hooksFile,'utf8'),edited);
+    await removeMcp('copilot',{apply:true,home,env});
+    mcp=JSON.parse(await readFile(where.mcpFile,'utf8'));
+    assert.deepEqual(mcp.mcpServers,{other:{command:'other-server'}});
+  }finally{await rm(home,{recursive:true,force:true});}
+});
+
+test('Antigravity: stdio bridge, marked memory rule, repeat and uninstall', async () => {
+  const {home,env}=await profile();
+  try{
+    const where=locations('antigravity',{home,env});
+    assert.equal(where.skillFile,join(home,'.gemini','skills','heurchain-memory','SKILL.md'));
+    const oldSkill=join(home,'.gemini','config','skills','heurchain-memory','SKILL.md');
+    await mkdir(dirname(oldSkill),{recursive:true});
+    await writeFile(oldSkill,'User-edited fixture');
+    await mkdir(join(home,'.gemini','config'),{recursive:true});
+    await writeFile(where.mcpFile,JSON.stringify({mcpServers:{other:{command:'other-server'}}},null,2)+'\n');
+    await writeFile(where.rulesFile,'# Global rules\n\nKeep this.\n');
+    const server=serverFor('antigravity',{endpoint:'http://127.0.0.1:8080/mcp/sse',home,env,node,platform:'linux'});
+    assert.equal(server.type,undefined);assert.equal(server.command,node);
+    await registerMcp('antigravity',server,{apply:true,home,env});
+    const mcp=JSON.parse(await readFile(where.mcpFile,'utf8'));
+    assert.deepEqual(mcp.mcpServers.other,{command:'other-server'});
+    assert.equal(mcp.mcpServers['heurchain-local'].command,node);
+    const args={client:'antigravity',state:state('antigravity'),home,env,node,platform:'linux'};
+    await installPieces({...args,recallHook:false,memoryRules:true,apply:true});
+    const rules=await readFile(where.rulesFile,'utf8');
+    assert.match(rules,/heurchain-memory:start/);assert.match(rules,/Keep this\./);
+    assert.equal((await installPieces({...args,recallHook:false,memoryRules:true,apply:true})).results.every(r=>!r.changed),true);
+    await removePieces({client:'antigravity',home,env,apply:true});
+    assert.equal(await readFile(oldSkill,'utf8'),'User-edited fixture');
+    assert.doesNotMatch(await readFile(where.rulesFile,'utf8'),/heurchain-memory:start/);
+    assert.match(await readFile(where.rulesFile,'utf8'),/Keep this\./);
+    await removeMcp('antigravity',{apply:true,home,env});
+    assert.deepEqual(JSON.parse(await readFile(where.mcpFile,'utf8')).mcpServers,{other:{command:'other-server'}});
+  }finally{await rm(home,{recursive:true,force:true});}
+});
+
+test('Muse: schema_version, settings hook merge, CLI add and uninstall', async () => {
+  const {home,env}=await profile();
+  try{
+    const where=locations('muse',{home,env});
+    await mkdir(join(home,'.config','muse'),{recursive:true});
+    await writeFile(where.hooksFile,JSON.stringify({theme:'dark',hooks:{Stop:[{hooks:[{type:'command',command:'echo other'}]}]}},null,2)+'\n');
+    const server=serverFor('muse',{endpoint:'http://127.0.0.1:8080/mcp/sse',home,env,node,platform:'linux'});
+    let addFailure=null;
+    const runImpl=async(name,args,{env:cliEnv})=>{
+      assert.equal(name,'muse');
+      const file=locations('muse',{home,env:cliEnv}).hooksFile;
+      if(args[1]==='add'){
+        assert.notEqual(file,where.hooksFile);
+        if(addFailure==='command')return {code:1,stderr:'synthetic CLI failure'};
+        const entry={type:'stdio',command:addFailure==='validation'?'unexpected':args[5],args:args.slice(6)};
+        await mkdir(dirname(file),{recursive:true});
+        await writeFile(file,JSON.stringify({mcpServers:{heurchain_local:entry},schema_version:1}));
+        return {code:0};
+      }
+      if(args[1]==='remove'){
+        const data=JSON.parse(await readFile(file,'utf8'));
+        delete data.mcpServers.heurchain_local;
+        await writeFile(file,JSON.stringify(data,null,2)+'\n');
+        return {code:0};
+      }
+      return {code:1};
+    };
+    await registerMcp('muse',server,{apply:true,home,env,runImpl});
+    let settings=JSON.parse(await readFile(where.hooksFile,'utf8'));
+    assert.equal(settings.theme,'dark');assert.equal(settings.mcpServers.heurchain_local.command,node);
+    const args={client:'muse',state:state('muse'),home,env,node,platform:'linux'};
+    await installPieces({...args,recallHook:true,apply:true});
+    settings=JSON.parse(await readFile(where.hooksFile,'utf8'));
+    assert.equal(settings.schema_version,1);assert.equal(settings.theme,'dark');
+    assert.equal(settings.hooks.Stop[0].hooks[0].command,'echo other');
+    assert.equal(settings.hooks.UserPromptSubmit.length,1);
+    assert.ok((await installPieces({...args,recallHook:true,apply:true})).results.every(r=>!r.changed));
+    const original=await readFile(where.hooksFile,'utf8');
+    const previousState=await readFile(where.stateFile,'utf8');
+    const upgrade={...server,args:['new-bridge']};
+    for(const [mode,message] of [['command',/mcp add failed/],['validation',/did not generate/]]){
+      addFailure=mode;
+      await assert.rejects(installPieces({...args,state:{...args.state,enabled:false},recallHook:false,apply:true,
+        register:()=>registerMcp('muse',upgrade,{apply:true,home,env,runImpl})}),message);
+      assert.equal(await readFile(where.hooksFile,'utf8'),original);
+      assert.equal(await readFile(where.stateFile,'utf8'),previousState);
+      assert.ok(existsSync(where.hookScript));
+    }
+    addFailure=null;
+    assert.equal((await registerMcp('muse',upgrade,{apply:true,home,env,runImpl})).replaced,true);
+    assert.deepEqual(JSON.parse(await readFile(where.hooksFile,'utf8')).mcpServers.heurchain_local.args,upgrade.args);
+    await removePieces({client:'muse',home,env,apply:true});
+    settings=JSON.parse(await readFile(where.hooksFile,'utf8'));
+    assert.equal(settings.schema_version,1);assert.equal(settings.theme,'dark');
+    assert.equal(settings.hooks.UserPromptSubmit,undefined);
+    assert.equal(settings.hooks.Stop[0].hooks[0].command,'echo other');
+    await removeMcp('muse',{apply:true,home,env,runImpl});
+    assert.equal(JSON.parse(await readFile(where.hooksFile,'utf8')).mcpServers.heurchain_local,undefined);
+  }finally{await rm(home,{recursive:true,force:true});}
+});
+
+test('JSON MCP merge is idempotent and preserves unrelated servers', () => {
+  const one=mergeMcpJson('{"mcpServers":{"other":{"command":"x"}},"theme":"dark"}\n','heurchain-local',{command:'node',args:['b']});
+  const data=JSON.parse(one);
+  assert.deepEqual(data.mcpServers.other,{command:'x'});assert.equal(data.theme,'dark');
+  assert.equal(mergeMcpJson(one,'heurchain-local',{command:'node',args:['b']}),one);
+  const removed=JSON.parse(mergeMcpJson(one,'heurchain-local',null,{remove:true}));
+  assert.deepEqual(removed.mcpServers,{other:{command:'x'}});assert.equal(removed.theme,'dark');
+});
+
+test('explicit recall preference survives an upgrade until changed', () => {
+  assert.equal(recallChoice('codex','0.170.0','macos',{},'opt-in').enabled,true);
+  assert.equal(recallChoice('claude','2.1.329','windows',{},'opt-out').enabled,false);
+  assert.equal(recallChoice('codex','0.170.0','macos',{'--no-recall-hook':true},'opt-in').source,'opt-out');
+  assert.equal(recallChoice('copilot',null,'macos',{},'opt-in').enabled,false);
+});
+
+
+test('connect keeps a verified endpoint and credential paired through reconfiguration and failures', async () => {
+  const {home,env}=await profile();
+  try{
+    const client='claude',where=locations(client,{home,env});
+    const legacy='HEURCHAIN_LOCAL_CLAUDE_KEY',newKey='hc_'+'b'.repeat(32);
+    const oldBase='http://127.0.0.1:19001',newBase='http://127.0.0.1:19002';
+    const oldEndpoint=endpointFor(oldBase).endpoint,newEndpoint=endpointFor(newBase).endpoint;
+    const mcpFile=join(home,'.claude.json');
+    const oldState=JSON.stringify(clientState({client,endpoint:oldEndpoint,tenantId:TENANT,variable:legacy}));
+    await mkdir(where.dir,{recursive:true});
+    await writeFile(where.legacyStateFile,oldState);
+    await persistKey(legacy,KEY,{home,platform:'linux'});
+    await registerMcp(client,serverFor(client,{endpoint:oldEndpoint,home,env,node,platform:'linux'}),{apply:true,home,env});
+    const originalMcp=await readFile(mcpFile,'utf8');
+    let fetched=0;
+    const opts={home,env,node,platform:'linux',out:()=>{},runImpl:async()=>({code:1}),
+      fetchImpl:async(url,request)=>{
+        fetched++;
+        assert.equal(request.redirect,'error');
+        const expected=url.startsWith(newBase)?newKey:KEY;
+        assert.ok(url.startsWith(newBase)||url.startsWith(oldBase));
+        assert.equal(request.headers?.['X-HeurChain-API-Key'],url.endsWith('/health')?undefined:expected);
+        if(url.endsWith('/health'))return Response.json({version:'fixture'});
+        return Response.json({result:{tools:[{name:'heurchain_search'},{name:'heurchain_store'}]}});
+      }};
+    const connect=(url,key,overrides={})=>main(['connect','--client',client,'--tenant',TENANT,'--url',url,'--apply'],
+      {...opts,env:{...env,...(key===undefined?{}:{HEURCHAIN_API_KEY:key})},...overrides});
+    const store={persistKey,removeKey,hasKey,readKey:storedKey};
+    await assert.rejects(connect(newBase),/for this broker and tenant/);
+    assert.equal(fetched,0);
+    for(const [overrides,expected] of [
+      [{keyStore:{...store,persistKey:async(...args)=>{await persistKey(...args);throw Error('fixture stage write failure');}}},/stage write failure/],
+      [{keyStore:{...store,readKey:(name,options)=>name===legacy?storedKey(name,options):''}},/verify staged/],
+      [{register:async()=>{throw Error('fixture registration failure');}},/registration failure/],
+      [{register:async(...args)=>{
+        const result=await registerMcp(...args);
+        // Fail the final publish after native registration, so its rollback
+        // and the staged helper state must both be covered.
+        await writeFile(where.stateFile+'.hc-setup.lock','fixture');
+        return result;
+      }},/holds .*lock/],
+    ]){
+      await assert.rejects(connect(newBase,newKey,overrides),expected);
+      await rm(where.stateFile+'.hc-setup.lock',{force:true});
+      assert.equal(await readFile(mcpFile,'utf8'),originalMcp);
+      assert.equal(await readFile(where.legacyStateFile,'utf8'),oldState);
+      assert.equal(storedKey(legacy,{home,platform:'linux'}),KEY);
+      assert.equal(existsSync(where.stateFile),false);
+      assert.deepEqual(await connectionReferences(client,home),[]);
+    }
+
+    let activation;
+    await connect(newBase,newKey,{out:text=>activation=JSON.parse(text)});
+    let active=JSON.parse(await readFile(where.stateFile,'utf8'));
+    assert.equal(active.endpoint,newEndpoint);
+    assert.equal(storedKey(active.variable,{home,env:{[active.variable]:KEY}}),newKey);
+    const snapshot=connectionStateFile(where,active.variable);
+    const helperState=JSON.parse(await readFile(snapshot,'utf8'));
+    const registered=JSON.parse(await readFile(mcpFile,'utf8')).mcpServers['heurchain-local'];
+    assert.equal(registered.url,helperState.endpoint);
+    assert.ok(registered.headersHelper.includes(active.variable));
+    assert.equal(helperState.variable,active.variable);
+    assert.equal(await readFile(where.legacyStateFile,'utf8'),oldState);
+    assert.equal(storedKey(legacy,{home,platform:'linux'}),KEY);
+    assert.ok(!JSON.stringify(activation).includes(newKey));
+
+    const firstRef=active.variable;
+    await connect(newBase,undefined);
+    assert.deepEqual(await connectionReferences(client,home),[firstRef]);
+    await connect(oldBase,KEY);
+    active=JSON.parse(await readFile(where.stateFile,'utf8'));
+    assert.notEqual(active.variable,firstRef);
+    assert.equal(active.endpoint,oldEndpoint);
+    assert.equal(storedKey(active.variable,{home}),KEY);
+    assert.deepEqual(JSON.parse(await readFile(snapshot,'utf8')),helperState);
+    assert.equal(storedKey(firstRef,{home}),newKey);
+
+    await main(['uninstall','--client',client,'--apply'],opts);
+    assert.deepEqual(await connectionReferences(client,home),[]);
+    assert.equal(existsSync(snapshot),false);
+  }finally{await rm(home,{recursive:true,force:true});}
+});
+
+test('a failed fresh activation leaves no active pair or staged key', async () => {
+  const {home,env}=await profile();
+  try{
+    const client='copilot',where=locations(client,{home,env});
+    const args=['connect','--client',client,'--tenant',TENANT,'--apply'];
+    const opts={home,env:{...env,HEURCHAIN_API_KEY:KEY},node,platform:'linux',out:()=>{},
+      fetchImpl:async()=>Response.json({result:{tools:[{name:'heurchain_search'},{name:'heurchain_store'}]}}),
+      register:async()=>{throw Error('fixture registration failure');}};
+    await assert.rejects(main(args,opts),/registration failure/);
+    assert.equal(existsSync(where.stateFile),false);
+    assert.equal(existsSync(where.mcpFile),false);
+    assert.equal(existsSync(where.bridgeScript),false);
+    assert.deepEqual(await connectionReferences(client,home),[]);
   }finally{await rm(home,{recursive:true,force:true});}
 });

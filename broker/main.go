@@ -93,16 +93,17 @@ func main() {
 
 	// Request-path pool — sized for concurrent handlers.
 	rdb := redis.NewClient(&redis.Options{
-		Addr:             cfg.Redis.Addr,
-		Password:         cfg.Redis.Password,
-		DB:               cfg.Redis.DB,
-		PoolSize:         50,
-		MinIdleConns:     5,
-		PoolTimeout:      2 * time.Second, // fail fast instead of hanging 30s
-		DialTimeout:      2 * time.Second,
-		ReadTimeout:      3 * time.Second,
-		WriteTimeout:     3 * time.Second,
-		DisableIndentity: true,
+		Addr:                  cfg.Redis.Addr,
+		Password:              cfg.Redis.Password,
+		DB:                    cfg.Redis.DB,
+		PoolSize:              50,
+		MinIdleConns:          5,
+		PoolTimeout:           2 * time.Second, // fail fast instead of hanging 30s
+		DialTimeout:           2 * time.Second,
+		ReadTimeout:           3 * time.Second,
+		WriteTimeout:          3 * time.Second,
+		DisableIndentity:      true,
+		ContextTimeoutEnabled: true, // keep socket I/O within request work budgets
 	})
 	// Background worker pool — separate so workers can't starve HTTP handlers.
 	bgRdb := redis.NewClient(&redis.Options{
@@ -124,18 +125,29 @@ func main() {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	semanticIndexDone := RunSemanticIndexWorker(ctx, bgRdb, defaultQdrantClient)
+	// Maintenance mode is the operator write fence: background workers that
+	// move the index are not started, and mutating routes return 503 (see
+	// maintenance.go). Read routes and /health, /ready keep serving.
+	maintenanceMode := cfg.MaintenanceMode
+	if maintenanceMode {
+		log.Println("MAINTENANCE MODE: background workers suppressed; mutating routes return 503")
+	}
+	semanticIndexDone := closedDoneChan()
+	if !maintenanceMode {
+		semanticIndexDone = RunSemanticIndexWorker(ctx, bgRdb, defaultQdrantClient)
+	}
 	// Workers use bgRdb so they cannot starve the request-path pool.
 	// Initial run is delayed 2 min so the broker reaches steady state first.
 	consolidationInterval := time.Duration(cfg.Consolidation.IntervalSeconds) * time.Second
 	SetConsolidationConfig(&ConsolidationConfig{
-		Interval:           consolidationInterval,
-		PromotionThreshold: cfg.Consolidation.PromotionThreshold,
-		DecayRates:         cfg.Consolidation.DecayRates,
-		PromoteLive:        *cfg.Consolidation.PromoteLive,
-		DecayDefault:       cfg.Consolidation.DecayDefault,
-		DemoteFraction:     cfg.Consolidation.DemoteFraction,
-		DemoteFloor:        cfg.Consolidation.DemoteFloor,
+		Interval:            consolidationInterval,
+		PromotionThreshold:  cfg.Consolidation.PromotionThreshold,
+		DecayRates:          cfg.Consolidation.DecayRates,
+		PromoteLive:         *cfg.Consolidation.PromoteLive,
+		DecayDefault:        cfg.Consolidation.DecayDefault,
+		DemoteFraction:      cfg.Consolidation.DemoteFraction,
+		DemoteFloor:         cfg.Consolidation.DemoteFloor,
+		DemoteMinWorkingSet: *cfg.Consolidation.DemoteMinWorkingSet,
 	})
 	if crossAgentEnabled(cfg) {
 		log.Println("cross_agent_visibility ON (cooperative): per-agent corpus isolation enforced on " +
@@ -153,83 +165,21 @@ func main() {
 	}
 	selector := fmt.Sprintf("threshold=%.2f (absolute)", cfg.Consolidation.PromotionThreshold)
 	if cfg.Consolidation.DemoteFraction > 0 {
-		selector = fmt.Sprintf("rank-cut=bottom %.0f%% (max %d/sweep)",
-			cfg.Consolidation.DemoteFraction*100, cfg.Consolidation.DemoteFloor)
+		selector = fmt.Sprintf("rank-cut=bottom %.0f%% (max %d/sweep, working-set floor %d)",
+			cfg.Consolidation.DemoteFraction*100, cfg.Consolidation.DemoteFloor,
+			*cfg.Consolidation.DemoteMinWorkingSet)
 	}
 	log.Printf("Consolidation: %s interval=%s %s decay_default=%.2f decay_rates=%v",
 		mode, consolidationInterval, selector,
 		cfg.Consolidation.DecayDefault, cfg.Consolidation.DecayRates)
-	RunConsolidationWorker(ctx, bgRdb, srv.db, consolidationInterval)
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/", srv.logRequest(srv.handleDiscovery))
-	mux.HandleFunc("/health", srv.logRequest(srv.handleHealth))
-	mux.HandleFunc("/ready", srv.logRequest(srv.handleReady))
-	mux.HandleFunc("/openapi.json", srv.logRequest(srv.handleOpenAPI))
-	mux.HandleFunc("/store", srv.logRequest(srv.tenantStatusGuard(srv.rpmGuard(srv.handleStore))))
-	mux.HandleFunc("/query", srv.logRequest(srv.tenantStatusGuard(srv.rpmGuard(srv.handleQuery))))
-	mux.HandleFunc("/search", srv.logRequest(srv.tenantStatusGuard(srv.rpmGuard(srv.handleSearch))))
-	mux.HandleFunc("/embed", srv.logRequest(srv.tenantStatusGuard(srv.rpmGuard(srv.handleEmbed))))
-	mux.HandleFunc("/promote", srv.logRequest(srv.tenantStatusGuard(srv.rpmGuard(srv.handlePromote))))
-	mux.HandleFunc("/session/start", srv.logRequest(srv.tenantStatusGuard(srv.rpmGuard(srv.handleSessionStart))))
-	mux.HandleFunc("/session/end", srv.logRequest(srv.tenantStatusGuard(srv.rpmGuard(srv.handleSessionEnd))))
-	mux.HandleFunc("/session/", srv.logRequest(srv.tenantStatusGuard(srv.rpmGuard(srv.handleSessionCtx))))
-	mux.HandleFunc("/agent/", srv.logRequest(srv.tenantStatusGuard(srv.rpmGuard(srv.handleAgentRecall))))
-	mux.HandleFunc("/mcp/sse", srv.logRequest(srv.handleMCPSSE))
-	mux.HandleFunc("/mcp/message", srv.logRequest(srv.handleMCPMessage))
-	mux.HandleFunc("/admin/tenants", srv.logRequest(func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method {
-		case http.MethodPost:
-			srv.handleAdminCreateTenant(w, r)
-		case http.MethodGet:
-			srv.handleAdminListTenants(w, r)
-		default:
-			jsonError(w, "method not allowed", http.StatusMethodNotAllowed)
-		}
-	}))
-	mux.HandleFunc("/admin/tenants/", srv.logRequest(srv.handleAdminRevokeKey))
-	// NOTE: /vault/* deliberately carries no guard middleware here. These
-	// handlers take tenant_id from the QUERY STRING and authenticate in-handler
-	// (API key, admin basic auth), whereas tenantStatusGuard/rpmGuard read the
-	// tenant HEADER. Wrapping these routes in that middleware 400s every
-	// legitimate call. See vault.go.
-	mux.HandleFunc("/vault/flush-working-memory", srv.logRequest(srv.handleVaultFlush))
-	mux.HandleFunc("/vault/export", srv.logRequest(srv.handleVaultExport))
-	mux.HandleFunc("/vault/stats", srv.logRequest(srv.handleVaultStats))
-
-	// Import lives under /admin/ because it is restore tooling and a bulk write
-	// path. The handler keeps its own admin-auth check, so this is defence in
-	// depth rather than a replacement. Registered on the exact pattern, which
-	// Go's ServeMux prefers over the "/admin/" subtree.
-	mux.HandleFunc("/admin/vault/import", srv.logRequest(srv.handleVaultImport))
-	mux.HandleFunc("/admin/vault/rehydrate", srv.logRequest(srv.handleVaultRehydrate))
-	mux.HandleFunc("/memory/manifest", srv.logRequest(srv.tenantStatusGuard(srv.handleMemoryManifest)))
-	for path, handler := range map[string]http.HandlerFunc{
-		"/memory/get": srv.handleMemoryGet, "/memory/list": srv.handleMemoryList,
-		"/memory/update": srv.handleMemoryUpdate, "/memory/forget": srv.handleMemoryForget,
-		"/memory/checkpoint": srv.handleMemoryCheckpoint, "/memory/resume": srv.handleMemoryResume,
-	} {
-		mux.HandleFunc(path, srv.logRequest(srv.tenantStatusGuard(srv.rpmGuard(handler))))
+	if !maintenanceMode {
+		RunConsolidationWorker(ctx, bgRdb, srv.db, consolidationInterval)
 	}
-	mux.HandleFunc("/memory/provenance", srv.logRequest(srv.tenantStatusGuard(srv.rpmGuard(srv.handleMemoryProvenance))))
-	mux.HandleFunc("/vectors/", srv.logRequest(srv.tenantStatusGuard(srv.rpmGuard(srv.handleVectorHistory))))
-	mux.HandleFunc("/agents", srv.logRequest(srv.handleAgents))
-	mux.HandleFunc("/agent-settings", srv.logRequest(srv.handleAgentSettings))
-	// Agent provenance: source IPs / user-agents / keys / activity, so a user can
-	// tell apart same-named agent instances across machines.
-	//
-	// tenantStatusGuard, not rpmGuard: rpmGuard always validates an API key and
-	// 401s before reaching the handler. tenantStatusGuard only reads the tenant
-	// header for the status check; resolveVaultCaller inside the handler still
-	// performs full authentication.
-	mux.HandleFunc("/agent-provenance", srv.logRequest(srv.tenantStatusGuard(srv.handleAgentProvenance)))
-	mux.HandleFunc("/admin/", srv.logRequest(srv.handleAdmin))
-	mux.HandleFunc("/admin/db-version", srv.logRequest(srv.handleDBVersion))
 
 	bindAddr := fmt.Sprintf("%s:%s", cfg.Server.Bind, cfg.Server.Port)
 	httpServer := &http.Server{
 		Addr:         bindAddr,
-		Handler:      mux,
+		Handler:      brokerRoutes(srv),
 		ReadTimeout:  time.Duration(cfg.Server.Timeout) * time.Second,
 		WriteTimeout: time.Duration(cfg.Server.Timeout) * time.Second,
 		IdleTimeout:  120 * time.Second,
@@ -281,4 +231,84 @@ func main() {
 
 	<-idleConnsClosed
 	log.Println("Server stopped gracefully")
+}
+
+func brokerRoutes(srv *Server) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", srv.logRequest(srv.handleDiscovery))
+	mux.HandleFunc("/health", srv.logRequest(srv.handleHealth))
+	mux.HandleFunc("/ready", srv.logRequest(srv.handleReady))
+	mux.HandleFunc("/openapi.json", srv.logRequest(srv.handleOpenAPI))
+	mux.HandleFunc("/store", srv.logRequest(srv.maintenanceFence(srv.tenantStatusGuard(srv.rpmGuard(srv.handleStore)))))
+	mux.HandleFunc("/query", srv.logRequest(srv.tenantStatusGuard(srv.rpmGuard(srv.handleQuery))))
+	mux.HandleFunc("/search", srv.logRequest(srv.tenantStatusGuard(srv.rpmGuard(srv.handleSearch))))
+	mux.HandleFunc("/embed", srv.logRequest(srv.tenantStatusGuard(srv.rpmGuard(srv.handleEmbed))))
+	mux.HandleFunc("/promote", srv.logRequest(srv.maintenanceFence(srv.tenantStatusGuard(srv.rpmGuard(srv.handlePromote)))))
+	mux.HandleFunc("/session/start", srv.logRequest(srv.maintenanceFence(srv.tenantStatusGuard(srv.rpmGuard(srv.handleSessionStart)))))
+	mux.HandleFunc("/session/end", srv.logRequest(srv.maintenanceFence(srv.tenantStatusGuard(srv.rpmGuard(srv.handleSessionEnd)))))
+	mux.HandleFunc("/session/", srv.logRequest(srv.tenantStatusGuard(srv.rpmGuard(srv.handleSessionCtx))))
+	mux.HandleFunc("/agent/", srv.logRequest(srv.tenantStatusGuard(srv.rpmGuard(srv.handleAgentRecall))))
+	mux.HandleFunc("/mcp/sse", srv.logRequest(srv.handleMCPSSE))
+	mux.HandleFunc("/mcp/message", srv.logRequest(srv.handleMCPMessage))
+	mux.HandleFunc("/admin/tenants", srv.logRequest(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost:
+			srv.handleAdminCreateTenant(w, r)
+		case http.MethodGet:
+			srv.handleAdminListTenants(w, r)
+		default:
+			jsonError(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+	}))
+	mux.HandleFunc("/admin/tenants/", srv.logRequest(srv.handleAdminRevokeKey))
+	// NOTE: /vault/* deliberately carries no guard middleware here. These
+	// handlers take tenant_id from the QUERY STRING and authenticate in-handler
+	// (API key, admin basic auth), whereas tenantStatusGuard/rpmGuard read the
+	// tenant HEADER. Wrapping these routes in that middleware 400s every
+	// legitimate call. See vault.go.
+	mux.HandleFunc("/vault/flush-working-memory", srv.logRequest(srv.maintenanceFence(srv.handleVaultFlush)))
+	mux.HandleFunc("/vault/export", srv.logRequest(srv.handleVaultExport))
+	mux.HandleFunc("/vault/stats", srv.logRequest(srv.handleVaultStats))
+
+	// Import lives under /admin/ because it is restore tooling and a bulk write
+	// path. The handler keeps its own admin-auth check, so this is defence in
+	// depth rather than a replacement. Registered on the exact pattern, which
+	// Go's ServeMux prefers over the "/admin/" subtree.
+	mux.HandleFunc("/admin/vault/import", srv.logRequest(srv.maintenanceFence(srv.handleVaultImport)))
+	mux.HandleFunc("/admin/vault/rehydrate", srv.logRequest(srv.maintenanceFence(srv.handleVaultRehydrate)))
+	// Index outbox tooling for the maintenance window. Registered on exact
+	// patterns and left unfenced so an operator can inspect and drain while
+	// maintenance mode is up.
+	mux.HandleFunc("/admin/index/outbox", srv.logRequest(srv.handleAdminIndexOutbox))
+	mux.HandleFunc("/admin/index/drain", srv.logRequest(srv.handleAdminIndexDrain))
+	mux.HandleFunc("/memory/manifest", srv.logRequest(srv.tenantStatusGuard(srv.handleMemoryManifest)))
+	for path, handler := range map[string]http.HandlerFunc{
+		"/memory/get": srv.handleMemoryGet, "/memory/list": srv.handleMemoryList,
+		"/memory/update":     srv.maintenanceFence(srv.handleMemoryUpdate),
+		"/memory/forget":     srv.maintenanceFence(srv.handleMemoryForget),
+		"/memory/checkpoint": srv.maintenanceFence(srv.handleMemoryCheckpoint),
+		"/memory/resume":     srv.handleMemoryResume,
+	} {
+		mux.HandleFunc(path, srv.logRequest(srv.tenantStatusGuard(srv.rpmGuard(handler))))
+	}
+	mux.HandleFunc("/memory/provenance", srv.logRequest(srv.tenantStatusGuard(srv.rpmGuard(srv.handleMemoryProvenance))))
+	mux.HandleFunc("/vectors/", srv.logRequest(srv.tenantStatusGuard(srv.rpmGuard(srv.handleVectorHistory))))
+	mux.HandleFunc("/agents", srv.logRequest(srv.maintenanceFence(srv.handleAgents)))
+	mux.HandleFunc("/agent-settings", srv.logRequest(srv.maintenanceFence(srv.handleAgentSettings)))
+	// Agent provenance: source IPs / user-agents / keys / activity, so a user can
+	// tell apart same-named agent instances across machines.
+	//
+	// tenantStatusGuard, not rpmGuard: rpmGuard always validates an API key and
+	// 401s before reaching the handler. tenantStatusGuard only reads the tenant
+	// header for the status check; resolveVaultCaller inside the handler still
+	// performs full authentication.
+	mux.HandleFunc("/agent-provenance", srv.logRequest(srv.tenantStatusGuard(srv.handleAgentProvenance)))
+	// Common Agent Space (space.go). One handler owns the whole /v1/spaces
+	// subtree; the MCP space tools dispatch into it through the same guards.
+	mux.HandleFunc("/v1/spaces", srv.logRequest(srv.maintenanceFence(srv.tenantStatusGuard(srv.rpmGuard(srv.handleSpaces)))))
+	mux.HandleFunc("/v1/spaces/", srv.logRequest(srv.maintenanceFence(srv.tenantStatusGuard(srv.rpmGuard(srv.handleSpaces)))))
+	mux.HandleFunc("/admin/", srv.logRequest(srv.handleAdmin))
+	mux.HandleFunc("/admin/db-version", srv.logRequest(srv.handleDBVersion))
+
+	return mux
 }

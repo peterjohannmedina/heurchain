@@ -21,7 +21,7 @@ docs/agent-setup.md) adds the MCP entry, this skill and the optional recall hook
 For self-hosted REST, use the configured broker's API-key and tenant headers
 (defaults: X-HeurChain-API-Key and X-HeurChain-Tenant). For a hosted OAuth
 connection, use its existing consented access. Never print or store secret values.
-A self-hosted 0.6.1-oss.1 key is tenant-wide: it can read and write, so read-only
+A self-hosted 0.6.9-oss.1 key is tenant-wide: it can read and write, so read-only
 intent is yours to keep, not something the key enforces.
 
 When prior context is relevant, orient with heurchain_manifest and search before

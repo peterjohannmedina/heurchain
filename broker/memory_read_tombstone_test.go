@@ -71,7 +71,7 @@ func TestReadsHideResurrectedForgottenMemory(t *testing.T) {
 		onlyKeep("/search retrieval_mode="+mode, ids)
 	}
 
-	session := &mcpSession{apiKey: "test-key", tenantID: "t1"}
+	session := mcpPrincipal{apiKey: "test-key", tenantID: "t1"}
 	for _, tool := range []string{"heurchain_search", "heurchain_query"} {
 		data, err := f.s.invokeMCPTool(ctx, session, tool, json.RawMessage(`{"text":"`+phrase+`"}`))
 		if err != nil {
@@ -136,6 +136,12 @@ func TestReadsHideResurrectedForgottenMemory(t *testing.T) {
 		t.Fatal(err)
 	}
 	files := exportVault(t, f.s, "t1")
+	// The archive also carries manifest.json, which is checked along with the
+	// Markdown below: it must not name the forgotten record either.
+	if strings.Contains(files[vaultManifestName], "gone-residue") {
+		t.Fatalf("manifest names a forgotten record:\n%s", files[vaultManifestName])
+	}
+	delete(files, vaultManifestName)
 	if len(files) != 1 || files["keep.md"] == "" {
 		names := []string{}
 		for name := range files {

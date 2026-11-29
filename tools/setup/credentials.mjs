@@ -1,18 +1,24 @@
-// Stores a client's broker API key where the bridge, headers helper and recall
-// hook find it after a restart: a per-client user environment variable,
-// HEURCHAIN_LOCAL_<CLIENT>_KEY. On Windows that is HKCU\Environment; elsewhere a
-// private file, ~/.heurchain/credentials.env (mode 0600). The value is passed on
-// stdin or written to the private file, never on a command line, and never
-// printed or logged.
+// New connections use immutable private key files. The legacy store remains
+// readable for upgrades and removable on uninstall.
 import {spawn} from 'node:child_process';
-import {mkdir,writeFile,readFile,chmod} from 'node:fs/promises';
+import {mkdir,writeFile,readFile,chmod,open,unlink,readdir} from 'node:fs/promises';
 import {join,dirname} from 'node:path';
 import os from 'node:os';
+import {randomUUID} from 'node:crypto';
 
-export const VARIABLE=/^HEURCHAIN_LOCAL_[A-Z0-9]{2,24}_KEY$/;
-// Keys minted by POST /admin/tenants on the 0.6.1-oss.1 broker.
+export const VARIABLE=/^HEURCHAIN_LOCAL_[A-Z0-9]{2,24}_KEY(?:_[A-F0-9]{32})?$/;
+export const STAGED=/^HEURCHAIN_LOCAL_[A-Z0-9]{2,24}_KEY_[A-F0-9]{32}$/;
+// Keys minted by POST /admin/tenants on the self-hosted broker.
 export const KEY=/^hc_[0-9a-f]{32}$/;
 export const variableFor=client=>'HEURCHAIN_LOCAL_'+client.toUpperCase()+'_KEY';
+export const connectionReference=client=>variableFor(client)+'_'+randomUUID().replaceAll('-','').toUpperCase();
+const keysDir=home=>join(home,'.heurchain','keys');
+
+export async function connectionReferences(client,home){
+  try{
+    return (await readdir(keysDir(home))).filter(name=>name.startsWith(variableFor(client)+'_')&&STAGED.test(name));
+  }catch(error){if(error.code==='ENOENT')return [];throw error;}
+}
 
 function powershell(script,{variable,input}){
   return new Promise((resolve,reject)=>{
@@ -33,6 +39,13 @@ const envFile=home=>join(home,'.heurchain','credentials.env');
 
 export async function persistKey(variable,value,{platform=process.platform,home=os.homedir(),setUserVariable=setUser}={}){
   if(!VARIABLE.test(variable)||!KEY.test(value))throw Error('Refusing to store an unexpected variable name or key format (expected hc_ followed by 32 hex characters).');
+  if(STAGED.test(variable)){
+    const dir=keysDir(home),file=join(dir,variable);
+    await mkdir(dir,{recursive:true,mode:0o700});
+    const handle=await open(file,'wx',0o600);
+    try{await handle.writeFile(value+'\n');await handle.sync();}finally{await handle.close();}
+    return {method:'private-connection-file',location:file};
+  }
   if(platform==='win32'){
     await setUserVariable(variable,value);
     return {method:'windows-user-environment',location:'HKCU\\Environment\\'+variable,
@@ -48,6 +61,11 @@ export async function persistKey(variable,value,{platform=process.platform,home=
 
 export async function removeKey(variable,{platform=process.platform,home=os.homedir(),removeUserVariable=removeUser}={}){
   if(!VARIABLE.test(variable))throw Error('Refusing to remove an unexpected variable name.');
+  if(STAGED.test(variable)){
+    const file=join(keysDir(home),variable);
+    try{await unlink(file);return {removed:true};}
+    catch(error){if(error.code==='ENOENT')return {removed:false};throw error;}
+  }
   if(platform==='win32'){await removeUserVariable(variable);return {removed:true,location:'HKCU\\Environment\\'+variable};}
   const file=envFile(home);let text;
   try{text=await readFile(file,'utf8');}catch(e){if(e.code==='ENOENT')return {removed:false,location:file};throw e;}
@@ -59,6 +77,10 @@ export async function removeKey(variable,{platform=process.platform,home=os.home
 // Presence only; the value is never returned.
 export async function hasKey(variable,{platform=process.platform,home=os.homedir(),hasUserVariable=hasUser}={}){
   if(!VARIABLE.test(variable))return false;
+  if(STAGED.test(variable)){
+    try{return KEY.test((await readFile(join(keysDir(home),variable),'utf8')).trim());}
+    catch(error){if(error.code==='ENOENT')return false;throw error;}
+  }
   if(platform==='win32')return hasUserVariable(variable);
   try{return (await readFile(envFile(home),'utf8')).split('\n').some(l=>l.startsWith(`export ${variable}=`));}catch{return false;}
 }

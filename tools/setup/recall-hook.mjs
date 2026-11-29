@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 // HeurChain automatic recall hook (UserPromptSubmit, command handler) for a
-// self-hosted broker.
+// self-hosted broker. Claude Code, Codex and Muse send hook_event_name
+// "UserPromptSubmit".
 //
 // Canonical source: tools/setup/recall-hook.mjs. `node tools/setup/cli.mjs connect`
 // copies this file into ~/.heurchain/<client>/ and registers it with the client.
 // Node built-ins only.
 //
-// Contract (qualified against a local 0.6.1-oss.1 broker; see docs/agent-setup.md):
+// Contract (qualified against a local 0.6.1-oss.1 broker; the search contract is unchanged; see docs/agent-setup.md):
 //   stdin  : the client's UserPromptSubmit JSON (hook_event_name, prompt, cwd, ...)
 //   stdout : nothing, or {"hookSpecificOutput":{"hookEventName":"UserPromptSubmit",
 //            "additionalContext":"..."}}, which Claude Code and Codex CLI place in
@@ -27,7 +28,7 @@ import {spawnSync} from 'node:child_process';
 import {homedir} from 'node:os';
 import {join} from 'node:path';
 
-export const RECALL_HOOK_VERSION = '1.3.0-oss.1';
+export const RECALL_HOOK_VERSION = '1.3.0-oss.2';
 export const OFF_VALUES = new Set(['off', '0', 'false', 'no', 'disabled']);
 const MAX_STDIN = 256 * 1024;
 
@@ -86,11 +87,16 @@ export function formatContext(rows, {maxChars}) {
   return body ? header + body + footer : '';
 }
 
-export const VARIABLE = /^HEURCHAIN_LOCAL_[A-Z0-9]{2,24}_KEY$/;
+export const VARIABLE = /^HEURCHAIN_LOCAL_[A-Z0-9]{2,24}_KEY(?:_[A-F0-9]{32})?$/;
+const isConnectionReference = variable => /_KEY_[A-F0-9]{32}$/.test(variable);
 // Where setup stored the key, for clients that start without it in their environment.
 export function storedKey(variable, {platform = process.platform, home = homedir(), run = spawnSync} = {}) {
   if (!VARIABLE.test(String(variable))) return '';
   try {
+    if (isConnectionReference(variable)) {
+      const key = readFileSync(join(home, '.heurchain', 'keys', variable), 'utf8').trim();
+      return /^hc_[0-9a-f]{32}$/.test(key) ? key : '';
+    }
     if (platform === 'win32') {
       const r = run('reg', ['query', 'HKCU\\Environment', '/v', variable], {encoding: 'utf8', windowsHide: true, timeout: 3000});
       const m = String(r.stdout || '').match(new RegExp('^\\s*' + variable + '\\s+REG_(?:EXPAND_)?SZ\\s+(\\S+)\\s*$', 'm'));
@@ -103,7 +109,7 @@ export function storedKey(variable, {platform = process.platform, home = homedir
 }
 
 export function isPromptEvent(event) {
-  return Boolean(event) && (event.hook_event_name ?? event.hookEventName) === 'UserPromptSubmit';
+  return (event?.hook_event_name ?? event?.hookEventName) === 'UserPromptSubmit';
 }
 
 // Only http(s) MCP endpoints; setup writes the broker's /mcp/sse URL here.
@@ -115,14 +121,16 @@ function endpointOf(state) {
 
 export async function recall(event, {state, env = process.env, fetchImpl = globalThis.fetch, readStored = storedKey} = {}) {
   if (OFF_VALUES.has(String(env.HEURCHAIN_RECALL_HOOK || '').trim().toLowerCase()) || state.enabled === false) return null;
-  if (!isPromptEvent(event) || typeof event.prompt !== 'string' || !needsRecall(event.prompt)) return null;
-  const key = env[state.variable] || readStored(state.variable);
+  if (!event || !isPromptEvent(event) || typeof event.prompt !== 'string' || !needsRecall(event.prompt)) return null;
+  const key = (!isConnectionReference(state.variable) && env[state.variable]) ||
+    readStored(state.variable, {home: state.credential_home || homedir()});
   if (!key) return null; // Not configured in this process: no lookup, no evidence.
   const timeoutMs = Math.min(Math.max(Number(state.timeout_ms) || 2500, 250), 8000);
   const limit = Math.min(Math.max(Number(state.limit) || 3, 1), 5);
   const minScore = Number.isFinite(Number(state.min_dense_score)) ? Number(state.min_dense_score) : 0.55;
   const response = await fetchImpl(endpointOf(state), {
     method: 'POST',
+    redirect: 'error',
     signal: AbortSignal.timeout(timeoutMs),
     headers: {
       'Content-Type': 'application/json', 'Accept': 'application/json, text/event-stream',

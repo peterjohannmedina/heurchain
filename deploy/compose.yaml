@@ -1,4 +1,4 @@
-# HeurChain self-hosted stack: broker 0.6.1-oss.1 + Redis + Qdrant + Ollama embeddings.
+# HeurChain self-hosted stack: broker 0.6.9-oss.1 + Redis + Qdrant + Ollama embeddings.
 #
 #   cp deploy/.env.example deploy/.env      # then set ADMIN_USER / ADMIN_PASS
 #   docker compose -f deploy/compose.yaml up -d --build
@@ -32,6 +32,7 @@ services:
     env_file: [./.env]
     environment:
       QDRANT_URL: http://qdrant:6333
+      HEURCHAIN_VAULT_SCRATCH_DIR: /var/lib/heurchain
     # Lets broker.yaml reach an embedder on the host as host.docker.internal.
     extra_hosts: ["host.docker.internal:host-gateway"]
     depends_on:

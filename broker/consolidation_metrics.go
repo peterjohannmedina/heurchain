@@ -9,6 +9,7 @@ import "sync/atomic"
 var consolidationMetrics struct {
 	rankScanned           atomic.Uint64
 	rankIncomplete        atomic.Uint64
+	rankFloorHeld         atomic.Uint64
 	dryRunSelected        atomic.Uint64
 	promotions            atomic.Uint64
 	promotionFailures     atomic.Uint64
@@ -23,6 +24,7 @@ func consolidationMetricsSnapshot() map[string]uint64 {
 	return map[string]uint64{
 		"rank_scanned":            consolidationMetrics.rankScanned.Load(),
 		"rank_incomplete":         consolidationMetrics.rankIncomplete.Load(),
+		"rank_floor_held":         consolidationMetrics.rankFloorHeld.Load(),
 		"dry_run_selected":        consolidationMetrics.dryRunSelected.Load(),
 		"promotions":              consolidationMetrics.promotions.Load(),
 		"promotion_failures":      consolidationMetrics.promotionFailures.Load(),

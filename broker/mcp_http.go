@@ -28,17 +28,21 @@ func (s *Server) handleMCPHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	apiKey, tenantID := s.mcpCredentials(r)
-	sess := &mcpSession{tenantID: tenantID, apiKey: apiKey}
-	if sess.apiKey == "" || !validID.MatchString(sess.tenantID) {
+	if apiKey == "" || !validID.MatchString(tenantID) {
 		jsonError(w, "missing credentials", http.StatusUnauthorized)
 		return
 	}
-	if _, err := validateAPIKey(r.Context(), s.rdb, s.db, sess.tenantID, sess.apiKey); err != nil {
+	keyID, err := validateAPIKey(r.Context(), s.rdb, s.db, tenantID, apiKey)
+	if err != nil {
+		if writeAuthThrottled(w, err) {
+			return
+		}
 		jsonError(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+	principal := mcpPrincipal{tenantID: tenantID, apiKey: apiKey, readOnly: s.keyReadOnly(r.Context(), tenantID, keyID)}
 	var status string
-	if s.db.QueryRowContext(r.Context(), `SELECT status FROM tenants WHERE id=?`, sess.tenantID).Scan(&status) != nil || status != "active" {
+	if s.db.QueryRowContext(r.Context(), `SELECT status FROM tenants WHERE id=?`, tenantID).Scan(&status) != nil || status != "active" {
 		jsonError(w, "tenant suspended or cancelled", http.StatusForbidden)
 		return
 	}
@@ -54,5 +58,5 @@ func (s *Server) handleMCPHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
-	respondJSON(w, s.dispatchMCP(r.Context(), sess, &req))
+	respondJSON(w, s.dispatchMCP(r.Context(), principal, &req))
 }

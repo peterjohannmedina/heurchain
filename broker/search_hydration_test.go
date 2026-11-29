@@ -82,6 +82,13 @@ func TestSearchHydratesNonUUIDDocumentFoundByBothLegs(t *testing.T) {
 	// Authenticate through the auth-cache fast path, so the test does not have
 	// to mint a key and carry bcrypt into it.
 	epoch := authEpoch(ctx, s.rdb, "t1")
+	// Cached credentials must also have a live tenant and database row.
+	if _, err := s.db.Exec(`INSERT OR IGNORE INTO tenants(id,name,email) VALUES('t1','Search fixture','search@example.test')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`INSERT OR IGNORE INTO api_keys(id,tenant_id,key_hash) VALUES(1,'t1','fixture-cache-hash')`); err != nil {
+		t.Fatal(err)
+	}
 	cached, err := json.Marshal(cachedAuth{KeyID: 1, TenantID: "t1", Epoch: epoch})
 	if err != nil {
 		t.Fatal(err)

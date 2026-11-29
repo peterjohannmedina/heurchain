@@ -37,7 +37,14 @@ type ConsolidationConfig struct {
 
 	// DemoteFloor caps documents demoted per sweep when DemoteFraction > 0.
 	DemoteFloor int
+
+	// DemoteMinWorkingSet is the smallest active set the rank cut may leave
+	// behind. 0 disables the floor.
+	DemoteMinWorkingSet int
 }
+
+// defaultDemoteMinWorkingSet is the floor applied when the operator sets none.
+const defaultDemoteMinWorkingSet = 100
 
 // consolidationCfg is read by decayRate / activation / consolidateTenant.
 // Package-level state matches the pre-existing pattern in this file
@@ -54,6 +61,9 @@ var consolidationCfg = &ConsolidationConfig{
 	// Dry-run unless an operator arms it in broker.yaml.
 	PromoteLive:  false,
 	DecayDefault: 1.0,
+	// Protective by default, so a rank cut switched on without a floor being
+	// chosen cannot drain a small or idle tenant.
+	DemoteMinWorkingSet: defaultDemoteMinWorkingSet,
 }
 
 // SetConsolidationConfig injects operator-tunable parameters loaded from
@@ -76,6 +86,11 @@ func SetConsolidationConfig(cfg *ConsolidationConfig) {
 	}
 	if cfg.DemoteFloor <= 0 {
 		cfg.DemoteFloor = 1000
+	}
+	// DemoteMinWorkingSet is taken as given: 0 is a deliberate "no floor", and
+	// loadConfig has already turned an absent value into the default.
+	if cfg.DemoteMinWorkingSet < 0 {
+		cfg.DemoteMinWorkingSet = defaultDemoteMinWorkingSet
 	}
 	consolidationCfg = cfg
 }
@@ -420,6 +435,9 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 	if _, err := validateAPIKey(ctx, s.rdb, s.db, tenantID, apiKey); err != nil {
+		if writeAuthThrottled(w, err) {
+			return
+		}
 		jsonError(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}

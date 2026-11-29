@@ -333,6 +333,9 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	keyID, err := validateAPIKey(ctx, s.rdb, s.db, tenantID, apiKey)
 	if err != nil {
+		if writeAuthThrottled(w, err) {
+			return
+		}
 		jsonError(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}

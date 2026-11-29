@@ -347,6 +347,10 @@ func TestHybridSearchKeepsFilteredMatchBeyondUnfilteredTop(t *testing.T) {
 	if _, err := s.db.Exec(`INSERT INTO tenants (id,name,email) VALUES ('t1','Test','test@example.test')`); err != nil {
 		t.Fatal(err)
 	}
+	// Cached credentials must also have a live database row.
+	if _, err := s.db.Exec(`INSERT OR IGNORE INTO api_keys(id,tenant_id,key_hash) VALUES(1,'t1','fixture-cache-hash')`); err != nil {
+		t.Fatal(err)
+	}
 	auth, _ := json.Marshal(cachedAuth{KeyID: 1, TenantID: "t1"})
 	if err := s.rdb.Set(ctx, authCacheKey("test-key"), auth, time.Minute).Err(); err != nil {
 		t.Fatal(err)

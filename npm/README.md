@@ -3,18 +3,20 @@
 **One memory system for every AI agent you run, on your own infrastructure.**
 
 <!-- latest-update:start (keep README.md and npm/README.md identical; checked by tools/readme-banner.test.mjs) -->
-> **Latest update: your agent now checks memory on its own.** Claude Code and Codex CLI can
-> search HeurChain *before* they answer, without you asking them to. A small hook reads each
-> prompt; when it looks like it depends on earlier work (a past decision, a release plan, a
-> runbook), it runs a memory search and hands the agent the matching records together with
-> your prompt. Prompts that stand on their own are never sent, and it is easy to turn off.
+> **Latest update: five agent harnesses, automatic recall, and shared spaces.** Claude Code,
+> Codex CLI, GitHub Copilot in VS Code, Antigravity and Muse Code can share one self-hosted
+> memory. A small hook searches HeurChain before prompts that depend on earlier work and adds
+> the matching records to that prompt; prompts that stand on their own are never sent. The
+> broker also carries Common Agent Space: tenant-private spaces with ticket threads, a memory
+> dropbox and an ordered activity feed over HTTP and MCP.
 >
 > One command connects the agent and installs the memory skill. Automatic recall
 > is enabled by default only on qualified builds:
 > `node tools/setup/cli.mjs connect --client claude --tenant <tenant_id> --apply`
-> ([setup guide](https://github.com/peterjohannmedina/heurchain/blob/master/docs/agent-setup.md)). It works with the existing 0.6.1-oss.1 broker,
-> with no broker upgrade. It is on by default for Claude Code 2.1.329 and Codex CLI 0.170.0 on
-> Windows, the builds it was tested with; other versions and platforms can opt in.
+> ([setup guide](https://github.com/peterjohannmedina/heurchain/blob/master/docs/agent-setup.md)).
+> Claude Code 2.1.329 and Codex CLI 0.170.0 on Windows are the qualified recall builds; other
+> Claude Code and Codex builds and Muse are opt-in. Copilot setup installs MCP and the skill.
+> Antigravity CLI also offers a standing memory rule.
 <!-- latest-update:end -->
 
 <!-- research:start (keep README.md and npm/README.md identical; checked by tools/readme-banner.test.mjs) -->
@@ -37,7 +39,7 @@ vectors), fused into one ranking.
 > ### This package is the complete self-hosted HeurChain
 >
 > Everything a user or evaluator needs is in the package: the **memory broker** (Go source of
-> broker 0.6.1-oss.1 with its Docker Compose stack: Redis, Qdrant and an Ollama embedder), a
+> broker 0.6.9-oss.1 with its Docker Compose stack: Redis, Qdrant and an Ollama embedder), a
 > **`heurchain` CLI** that installs and runs it, and the **agent side**: MCP setup for Claude
 > Code and Codex, the memory skill and the automatic recall hook. It needs Node 20+ and Docker
 > Engine with Compose v2 (or Podman).
@@ -112,7 +114,7 @@ repository and run `docker compose -f deploy/compose.yaml up -d --build` yoursel
 
 ## Wire your agent
 
-**Claude Code or Codex CLI: one command.** It verifies the broker and key, adds the MCP entry,
+**Claude Code, Codex CLI, Copilot in VS Code, Antigravity or Muse Code: one command.** It verifies the broker and key, adds the MCP entry,
 installs the memory skill and, on qualified client builds, turns on automatic recall
 ([guide](https://github.com/peterjohannmedina/heurchain/blob/master/docs/agent-setup.md)):
 
@@ -160,12 +162,12 @@ you. Follow the session protocol in AGENT_CONFIG.json.
 | Path | For |
 |---|---|
 | `bin/heurchain.mjs` | The `heurchain` CLI: `init`, `up`, `status`, `tenant`, `connect`, `down` |
-| `broker/` | Go source of the HeurChain broker 0.6.1-oss.1, built by the Compose stack |
+| `broker/` | Go source of the HeurChain broker 0.6.9-oss.1, built by the Compose stack |
 | `deploy/` | Dockerfile, `compose.yaml` (broker, Redis, Qdrant, Ollama), `broker.yaml`, `.env.example`, systemd unit |
-| `tools/setup/` | Agent setup: MCP entry, skill and automatic recall hook for Claude Code and Codex CLI |
+| `tools/setup/` | Agent setup: MCP entry, skill and optional automatic recall for Claude Code, Codex, Copilot, Antigravity and Muse Code |
 | `skills/heurchain-memory/` | The memory skill (standing guidance for agents) |
 | `docs/` | Install guide and agent setup guide |
-| `AGENT_CONFIG.json` | Machine-readable manifest: auth headers, MCP and HTTP connection, session protocol, every HTTP operation and MCP tool of broker 0.6.1-oss.1 |
+| `AGENT_CONFIG.json` | Machine-readable manifest: auth headers, MCP and HTTP connection, session protocol, every HTTP operation and MCP tool of broker 0.6.9-oss.1 |
 | `AGENT_ONBOARDING.md` | The broker's own agent guide (the same text it serves at `GET /`) |
 
 ```js
@@ -176,7 +178,7 @@ console.log(config.authentication.headers);
 ## Upgrading from 1.x
 
 1.x was a Node.js server with its own Redis key layout (`doc:*`, `memory:*`, Obsidian/Ori
-vault tiers). Broker 0.6.1 does not read 1.x data in place. Run the new broker alongside
+vault tiers). Broker 0.6.9 does not read 1.x data in place. Run the new broker alongside
 the old one, with separate Redis instances, and re-store what you want to keep through
 `POST /store`. Keep the 1.x deployment until you have checked the results. The 1.x versions
 stay installable as `heurchain@1`.

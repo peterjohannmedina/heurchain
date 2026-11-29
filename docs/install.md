@@ -1,4 +1,4 @@
-# Installing HeurChain (self-hosted, broker 0.6.1-oss.1)
+# Installing HeurChain (self-hosted, broker 0.6.9-oss.1)
 
 Two supported paths: Docker Compose (recommended) or a native Linux service.
 Both run the same broker binary and need the same three services:
@@ -167,13 +167,18 @@ claude mcp add --transport http heurchain http://127.0.0.1:8080/mcp/sse \
   --header "X-HeurChain-API-Key: $KEY" --header "X-HeurChain-Tenant: $TENANT"
 ```
 
-For Claude Code and Codex CLI, `node tools/setup/cli.mjs connect` does this for you and keeps
-the key out of client config files; see [agent-setup.md](agent-setup.md).
+For Claude Code, Codex CLI, Copilot in VS Code, Antigravity and Muse Code,
+`node tools/setup/cli.mjs connect` does this for you and keeps the key out of client config
+files; see [agent-setup.md](agent-setup.md).
 
 Restarting the broker drops legacy SSE sessions (they live in memory); Streamable HTTP
 clients are unaffected.
 
 ### Opt in to restoring archived memories over MCP
+
+Vault export writes one Markdown file per record plus a `manifest.json` with file names,
+tiers, revisions and SHA-256 digests. Export and import have their own window
+(`server.vault_export_timeout_seconds`, default 1800). Version-1 archives still import.
 
 By default, restoring a vaulted memory requires the admin-only HTTP endpoint
 `POST /admin/vault/rehydrate`. To let MCP clients restore a memory by `doc_id`, set
@@ -193,6 +198,36 @@ remains admin-only either way.
 
 The similarly named `heurchain_promote` does the opposite: it conditionally archives
 an active memory. It does not boost retrieval or confirm that a fact is correct.
+
+## Maintenance mode
+
+Set `maintenance_mode: true` in `deploy/broker.yaml` and restart the broker before an
+index or Qdrant window. Background workers stay stopped. Mutating memory, session and
+space REST routes return `503` with `Retry-After`. MCP initialization and read tools stay
+available, and calls to mutating tools return an MCP tool error. `/health`, `/ready` and the
+REST checkpoint resume route keep serving. `GET /ready` reports `maintenance_mode: true`.
+
+Authenticated admins can still create tenants, revoke keys, inspect the index outbox
+and drain it. The following curl commands prompt for the admin password.
+
+```sh
+curl -fsS --user "$ADMIN_USER" http://127.0.0.1:8080/admin/index/outbox
+curl -fsS --user "$ADMIN_USER" -X POST http://127.0.0.1:8080/admin/index/drain
+```
+
+The drain reports `complete: true` only when the outbox is empty; deferred retries and
+lease contention are reported as an incomplete drain. Turn the flag off and restart when
+the window ends.
+
+## Agent Space
+
+Authenticated API keys can create tenant-private spaces, manage membership, open and
+answer ticket threads, post standalone memories and read an ordered activity feed through
+`/v1/spaces` or the `heurchain_space_*` / `heurchain_ticket_*` MCP tools. A space is
+visible only to its members; a key from another tenant receives `404`. A key whose
+`api_keys.role` is `mcp-client-read` is capped at the `reader` role and its MCP session
+lists only read-only tools. The self-hosted broker does not mint that role; ordinary
+tenant keys can write.
 
 ## Exposing it beyond localhost
 
@@ -243,8 +278,59 @@ volume avoids that cost.
 ## Upgrading from the 1.x Node edition
 
 The 1.x Node/Ansible edition (last release 1.4.2) stored memories in its own Redis layout.
-Broker 0.6.1 uses a different data model and **does not read 1.x data in place**. Run the
+Broker 0.6.x uses a different data model and **does not read 1.x data in place**. Run the
 new stack alongside the old one, with separate Redis instances, and re-store the memories you
 want to keep through `POST /store` (an export script against the 1.x API is the simplest
 route). No automated 1.x migration tool ships in this release. Keep the 1.x deployment until
 you have checked the results.
+
+## Upgrading from 0.6.1-oss.1
+
+Broker 0.6.9-oss.1 keeps the same Redis record layout and applies additive schema
+migrations in place: v12 is reserved, v13 adds the Agent Space tables and
+`api_keys.role`, and v14 adds per-actor ticket preferences. Existing archives, sessions,
+memories and API keys continue to work.
+
+1. Stop the broker or quiesce all writers, including operator activity, before taking a
+   coordinated Redis, SQLite and Qdrant backup. See [Backups](#backups).
+2. Replace the broker binary or image and start it. The migration log names each version
+   as it applies.
+3. Check `GET /health` reports `0.6.9-oss.1` and `GET /ready` is ready.
+4. Re-run agent setup for each client:
+   `node tools/setup/cli.mjs connect --client <client> --tenant <tenant_id> --apply`.
+   Include `--recall-hook` or `--no-recall-hook` if you explicitly chose either setting in
+   an older setup that did not record the preference. The new setup remembers your choice.
+5. Export one tenant and inspect `manifest.json` before relying on the new archive format.
+   Version-1 archives remain importable. With the Bash variables from the quickstart:
+
+   ```bash
+   curl -fsS --user "$ADMIN_USER" "http://127.0.0.1:8080/vault/export?tenant_id=$TENANT" -o vault.zip
+   unzip -p vault.zip manifest.json
+   ```
+
+Compose uses private on-disk scratch space on the broker data volume for exports and
+restores. Keep enough free space for the compressed upload (up to 1 GiB per restore)
+and concurrent operations. Native installs can set `HEURCHAIN_VAULT_SCRATCH_DIR` to an
+existing writable directory with capacity for those operations. By default native installs
+use the operating system's temporary directory. Linux and macOS unlink the open
+scratch file immediately. On Windows, scratch files are removed when the request ends.
+
+An identical replay of active content with the same record kind restores missing
+membership and queues indexing while preserving the content revision and history.
+Older records with no kind are ordinary records. A checkpoint restored over an
+otherwise identical ordinary record with missing membership creates a new revision.
+An existing checkpoint remains immutable. Same-kind repairs create no new store
+charge or store audit entry, and vault restore counts them as skipped. If completion of
+the original content write was unknown, a successful repair confirms only its own
+indexing work. The original write remains unconfirmed, with no retroactive usage or
+store audit entry.
+
+An interrupted restore reports confirmed imported, skipped and failed counts, plus the
+interruption reason. If a Redis write lost its acknowledgement, the receipt also reports
+an `unconfirmed` count when the broker cannot verify completion of the exact write,
+including its active membership and durable indexing work. The audit log records the
+outcome even after client disconnect.
+
+If you must roll back, restore the pre-upgrade Redis/SQLite backup rather than running an
+older binary against a migrated database. The new tables are additive, but older binaries
+do not understand the new session/space records.

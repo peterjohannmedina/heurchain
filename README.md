@@ -7,18 +7,20 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 <!-- latest-update:start (keep README.md and npm/README.md identical; checked by tools/readme-banner.test.mjs) -->
-> **Latest update: your agent now checks memory on its own.** Claude Code and Codex CLI can
-> search HeurChain *before* they answer, without you asking them to. A small hook reads each
-> prompt; when it looks like it depends on earlier work (a past decision, a release plan, a
-> runbook), it runs a memory search and hands the agent the matching records together with
-> your prompt. Prompts that stand on their own are never sent, and it is easy to turn off.
+> **Latest update: five agent harnesses, automatic recall, and shared spaces.** Claude Code,
+> Codex CLI, GitHub Copilot in VS Code, Antigravity and Muse Code can share one self-hosted
+> memory. A small hook searches HeurChain before prompts that depend on earlier work and adds
+> the matching records to that prompt; prompts that stand on their own are never sent. The
+> broker also carries Common Agent Space: tenant-private spaces with ticket threads, a memory
+> dropbox and an ordered activity feed over HTTP and MCP.
 >
 > One command connects the agent and installs the memory skill. Automatic recall
 > is enabled by default only on qualified builds:
 > `node tools/setup/cli.mjs connect --client claude --tenant <tenant_id> --apply`
-> ([setup guide](https://github.com/peterjohannmedina/heurchain/blob/master/docs/agent-setup.md)). It works with the existing 0.6.1-oss.1 broker,
-> with no broker upgrade. It is on by default for Claude Code 2.1.329 and Codex CLI 0.170.0 on
-> Windows, the builds it was tested with; other versions and platforms can opt in.
+> ([setup guide](https://github.com/peterjohannmedina/heurchain/blob/master/docs/agent-setup.md)).
+> Claude Code 2.1.329 and Codex CLI 0.170.0 on Windows are the qualified recall builds; other
+> Claude Code and Codex builds and Muse are opt-in. Copilot setup installs MCP and the skill.
+> Antigravity CLI also offers a standing memory rule.
 <!-- latest-update:end -->
 
 <!-- research:start (keep README.md and npm/README.md identical; checked by tools/readme-banner.test.mjs) -->
@@ -42,10 +44,11 @@ This repository is the **self-hosted edition**, and it is the complete package: 
 source, a Docker Compose stack that builds and runs it with everything it needs, a systemd
 unit for native installs, and the docs. No accounts, billing or cloud services are involved.
 
-> **Broker version: 0.6.1-oss.1 (frozen).** This edition is cut from the 0.6.1 broker.
-> Versions read `<mainline>-oss.<n>`, and `GET /health` reports `"edition": "oss"`. Changes
-> here are limited to fixes and documentation; new broker features are not added to this
-> line. See [CHANGELOG.md](CHANGELOG.md) for what differs from mainline 0.6.1.
+> **Broker version: 0.6.9-oss.1.** This edition is cut from the 0.6.9 broker. Versions read
+> `<mainline>-oss.<n>`, and `GET /health` reports `"edition": "oss"`. It carries the
+> self-hosted memory, vault, Agent Space and agent-setup surface; hosted-only features such
+> as billing, customer sign-in and external tracing are not included. See
+> [CHANGELOG.md](CHANGELOG.md) for what differs from mainline 0.6.9.
 
 ### Where to get what
 
@@ -124,11 +127,12 @@ checks the same flow, including MCP and recall after a full stack restart.
 
 ## Connect your agents
 
-**Claude Code or Codex CLI: one command.** [`tools/setup`](docs/agent-setup.md) verifies the
-broker and your key, adds the MCP entry, installs the [memory skill](skills/heurchain-memory/SKILL.md)
-and, on qualified client builds, turns on automatic recall (a prompt-submit hook that searches
-before prompts that depend on earlier work). It also handles repeat runs, upgrades and
-uninstall, without touching other MCP servers or hooks:
+**Claude Code, Codex CLI, Copilot in VS Code, Antigravity or Muse Code: one command.**
+[`tools/setup`](docs/agent-setup.md) verifies the broker and your key, adds the MCP entry,
+installs the [memory skill](skills/heurchain-memory/SKILL.md) and, where the client has a
+qualified contract, turns on automatic recall. Muse offers opt-in recall. Antigravity CLI
+offers an optional marked memory rule. Repeat runs, upgrades and uninstall
+leave other MCP servers and hooks alone:
 
 ```sh
 HEURCHAIN_API_KEY=... node tools/setup/cli.mjs connect --client claude --tenant <tenant_id> --apply
@@ -146,9 +150,9 @@ claude mcp add --transport http heurchain http://127.0.0.1:8080/mcp/sse \
 ```
 
 Any MCP client that supports Streamable HTTP and custom headers works the same way. The
-server exposes 24 tools (`heurchain_store`, `heurchain_search`, `heurchain_session_start`,
-`heurchain_manifest` and more). Legacy SSE (`GET /mcp/sse` plus `POST /mcp/message`) is also
-available.
+server exposes 36 tools (`heurchain_store`, `heurchain_search`, `heurchain_session_start`,
+`heurchain_manifest`, the `heurchain_space_*` and `heurchain_ticket_*` families, and more).
+Legacy SSE (`GET /mcp/sse` plus `POST /mcp/message`) is also available.
 
 **HTTP.** `POST /store`, `POST /search`, `POST /query`, `POST /session/start`,
 `GET /agent/{agent_id}`, `GET /memory/manifest` and the rest. `GET /openapi.json` on your
@@ -181,7 +185,7 @@ stops startup with an error naming it) and secrets in `deploy/.env`. The comment
 
 | Path | Contents |
 |---|---|
-| [`broker/`](broker) | The Go memory broker, version 0.6.1-oss.1 |
+| [`broker/`](broker) | The Go memory broker, version 0.6.9-oss.1 |
 | [`broker/schema.sql`](broker/schema.sql) | SQLite baseline schema, embedded in the broker and applied on first start |
 | [`deploy/`](deploy) | Dockerfile, Compose stack, example config, systemd unit |
 | [`docs/`](docs) | Installation and operation; diagram sources |

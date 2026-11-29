@@ -58,8 +58,9 @@ type migration struct {
 
 // Versions 4-10 belong to features omitted from the self-hosted edition as
 // incompatible. They stay defined as empty placeholders so the version sequence
-// matches the mainline 0.6.1 broker: a database created by either build reports
-// the same schema_version, and an upgrade never re-runs or skips a step.
+// matches the mainline broker: a database created by either build reports the
+// same schema_version, and an upgrade never re-runs or skips a step. v12 is
+// reserved for the same reason; v13/v14 add the self-hosted Agent Space tables.
 var migrations = func() []migration {
 	var ms []migration
 	for v := 4; v <= 10; v++ {

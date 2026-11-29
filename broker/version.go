@@ -18,7 +18,7 @@ package main
 // the self-hosted OSS edition. The suffix is valid
 // SemVer, a valid Docker tag and a valid git tag, and it never collides with a
 // hosted build, which keeps the plain mainline number.
-const brokerVersion = "0.6.1-oss.1"
+const brokerVersion = "0.6.9-oss.1"
 
 // brokerEdition is reported by GET /health so an operator can tell the
 // self-hosted OSS edition from a hosted build at a glance.

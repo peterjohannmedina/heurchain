@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
+	"runtime"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -16,7 +18,64 @@ import (
 
 var errUnauthorized = errors.New("unauthorized")
 
+// errAuthThrottled is returned instead of running bcrypt when every
+// slow-path slot stayed busy for authSlotWait.
+var errAuthThrottled = errors.New("authentication is busy, retry shortly")
+
+// writeAuthThrottled answers a throttled key check with 429 and Retry-After
+// instead of 401, so a legitimate client is told to retry rather than to
+// re-authenticate. It reports whether it wrote a response.
+func writeAuthThrottled(w http.ResponseWriter, err error) bool {
+	if !errors.Is(err, errAuthThrottled) {
+		return false
+	}
+	w.Header().Set("Retry-After", "5")
+	jsonError(w, err.Error(), http.StatusTooManyRequests)
+	return true
+}
+
 const authCacheTTL = 5 * time.Minute
+
+// A cache miss runs one bcrypt compare per active key of the tenant, and the
+// failure is never cached, so junk keys are an unauthenticated CPU amplifier.
+// The slow path is bounded process-wide rather than per client: behind a shared
+// reverse-proxy edge a per-IP bucket would let junk traffic lock out every
+// tenant, while a global bound cannot be aimed at one tenant and keeps bcrypt
+// off at least half the cores. Cache hits never wait for a slot.
+var authBcryptSlots = make(chan struct{}, max(1, runtime.GOMAXPROCS(0)/2))
+
+// authSlotWait is how long a slow-path check queues for a slot before the
+// request is answered 429. A var so tests can shorten it.
+var authSlotWait = 5 * time.Second
+
+// onAuthSlotWait is a test seam, called when a check has to queue for a slot.
+var onAuthSlotWait = func() {}
+
+// bcryptCompare is a seam for tests that count compares.
+var bcryptCompare = bcrypt.CompareHashAndPassword
+
+// acquireAuthSlot takes one slow-path slot and returns its release func, or
+// errAuthThrottled when none frees up within authSlotWait.
+func acquireAuthSlot(ctx context.Context) (func(), error) {
+	slots := authBcryptSlots
+	release := func() { <-slots }
+	select {
+	case slots <- struct{}{}:
+		return release, nil
+	default:
+	}
+	onAuthSlotWait()
+	t := time.NewTimer(authSlotWait)
+	defer t.Stop()
+	select {
+	case slots <- struct{}{}:
+		return release, nil
+	case <-t.C:
+		return nil, errAuthThrottled
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
 
 type cachedAuth struct {
 	KeyID    int64  `json:"key_id"`
@@ -57,16 +116,38 @@ func bumpAuthEpoch(ctx context.Context, rdb *redis.Client, tenantID string) {
 // Cache: on success, the key_id is stored in Redis for authCacheTTL to skip bcrypt on
 // subsequent requests. Failures are never cached (prevents timing-based enumeration).
 func validateAPIKey(ctx context.Context, rdb *redis.Client, db *sql.DB, tenantID, rawKey string) (int64, error) {
+	// No stored key is empty, so an empty key cannot match: skip bcrypt.
+	if rawKey == "" {
+		return 0, errUnauthorized
+	}
 	ck := authCacheKey(rawKey)
 	epoch := authEpoch(ctx, rdb, tenantID)
 
 	// Fast path — cache hit skips bcrypt entirely. Entries from an older
 	// epoch (i.e. minted before the last rotation/revocation) are ignored.
-	if cached, err := rdb.Get(ctx, ck).Result(); err == nil {
-		var ca cachedAuth
-		if json.Unmarshal([]byte(cached), &ca) == nil && ca.TenantID == tenantID && ca.Epoch == epoch {
-			return ca.KeyID, nil
+	cacheHit := func() (int64, bool, error) {
+		cached, err := rdb.Get(ctx, ck).Result()
+		if err != nil {
+			return 0, false, nil
 		}
+		var ca cachedAuth
+		if json.Unmarshal([]byte(cached), &ca) != nil || ca.TenantID != tenantID || ca.Epoch != epoch {
+			return 0, false, nil
+		}
+		// SQLite is authoritative for revocation. An epoch bump can fail,
+		// or race an in-flight cache fill; neither may revive a revoked key.
+		var active int
+		err = db.QueryRowContext(ctx, `SELECT 1 FROM api_keys WHERE id=? AND tenant_id=? AND revoked_at IS NULL`, ca.KeyID, tenantID).Scan(&active)
+		if err == nil {
+			return ca.KeyID, true, nil
+		}
+		if err == sql.ErrNoRows {
+			return 0, true, errUnauthorized
+		}
+		return 0, true, fmt.Errorf("check cached key: %w", err)
+	}
+	if id, hit, err := cacheHit(); hit {
+		return id, err
 	}
 
 	// Slow path — bcrypt validation against SQLite.
@@ -95,8 +176,21 @@ func validateAPIKey(ctx context.Context, rdb *redis.Client, db *sql.DB, tenantID
 		return 0, fmt.Errorf("scan keys: %w", err)
 	}
 
+	// The slot is taken after the SQLite read so a busy single connection
+	// cannot hold slots while no bcrypt is running.
+	release, err := acquireAuthSlot(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+	// A concurrent request with the same key may have filled the cache while
+	// this one queued for a slot; use it instead of repeating the compares.
+	if id, hit, err := cacheHit(); hit {
+		return id, err
+	}
+
 	for _, k := range candidates {
-		if bcrypt.CompareHashAndPassword([]byte(k.hash), []byte(rawKey)) == nil {
+		if bcryptCompare([]byte(k.hash), []byte(rawKey)) == nil {
 			// Fire-and-forget: don't block the auth path on the single SQLite writer.
 			// Bare goroutine with no handler recover() above it, so a panic here
 			// would take down the whole process.

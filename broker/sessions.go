@@ -42,9 +42,18 @@ func agentSessSetKey(tenantID, agentID string) string {
 
 const defaultSessionTTLSeconds = 3600
 
+// maxSessionTTLSeconds caps a session's lifetime (30 days). Clamping happens
+// on the integer, before the time.Duration conversion: a large ttl_seconds
+// would otherwise overflow to a negative TTL, and a negative EXPIRE deletes
+// the session meta key in the same transaction that created it.
+const maxSessionTTLSeconds = 30 * 24 * 3600
+
 func startSession(ctx context.Context, rdb *redis.Client, tenantID, agentID string, ttlSeconds int) (string, error) {
 	if ttlSeconds <= 0 {
 		ttlSeconds = defaultSessionTTLSeconds
+	}
+	if ttlSeconds > maxSessionTTLSeconds {
+		ttlSeconds = maxSessionTTLSeconds
 	}
 
 	sessionID := uuid.New().String()
@@ -67,6 +76,16 @@ func startSession(ctx context.Context, rdb *redis.Client, tenantID, agentID stri
 		return "", err
 	}
 	return sessionID, nil
+}
+
+// memoryContextLinked reports whether id is already in the session's context
+// list, so an unchanged replay of a store can leave the list untouched.
+func memoryContextLinked(ctx context.Context, rdb *redis.Client, tenantID, sessionID, id string) (bool, error) {
+	_, err := rdb.LPos(ctx, sessMemoryCtxKey(tenantID, sessionID), id, redis.LPosArgs{}).Result()
+	if err == redis.Nil {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func endSession(ctx context.Context, rdb *redis.Client, tenantID, sessionID string) error {
@@ -281,6 +300,9 @@ func (s *Server) handleSessionStart(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 	if _, err := validateAPIKey(ctx, s.rdb, s.db, tenantID, apiKey); err != nil {
+		if writeAuthThrottled(w, err) {
+			return
+		}
 		jsonError(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -292,6 +314,12 @@ func (s *Server) handleSessionStart(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		jsonError(w, "invalid json body", http.StatusBadRequest)
+		return
+	}
+	// agent_id becomes part of the agent's session-index key; hold it to the
+	// same shape every other write path enforces.
+	if req.AgentID != "" && !validID.MatchString(req.AgentID) {
+		jsonError(w, "invalid agent_id (alphanumeric, dash, dot, underscore only)", http.StatusBadRequest)
 		return
 	}
 
@@ -324,6 +352,9 @@ func (s *Server) handleSessionEnd(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 	if _, err := validateAPIKey(ctx, s.rdb, s.db, tenantID, apiKey); err != nil {
+		if writeAuthThrottled(w, err) {
+			return
+		}
 		jsonError(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -367,6 +398,9 @@ func (s *Server) handleSessionCtx(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 	if _, err := validateAPIKey(ctx, s.rdb, s.db, tenantID, apiKey); err != nil {
+		if writeAuthThrottled(w, err) {
+			return
+		}
 		jsonError(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -427,6 +461,9 @@ func (s *Server) handleAgentRecall(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 	if _, err := validateAPIKey(ctx, s.rdb, s.db, tenantID, apiKey); err != nil {
+		if writeAuthThrottled(w, err) {
+			return
+		}
 		jsonError(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}

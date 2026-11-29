@@ -32,6 +32,10 @@ func newRecallFixture(t *testing.T) *recallFixture {
 	f.s.config = &Config{}
 	f.s.config.Auth.APIKeyHeader = "X-HeurChain-API-Key"
 	f.s.config.Auth.TenantHeader = "X-HeurChain-Tenant"
+	// Cached credentials must also have a live database row.
+	if _, err := f.s.db.Exec(`INSERT OR IGNORE INTO api_keys(id,tenant_id,key_hash) VALUES(1,'t1','fixture-cache-hash')`); err != nil {
+		t.Fatal(err)
+	}
 	auth, _ := json.Marshal(cachedAuth{KeyID: 1, TenantID: "t1", Epoch: 0})
 	if err := f.s.rdb.Set(context.Background(), authCacheKey("test-key"), auth, time.Hour).Err(); err != nil {
 		t.Fatal(err)
@@ -183,7 +187,9 @@ func TestRecallStoreDenseRoundTripAndUpdate(t *testing.T) {
 		t.Fatalf("update left stale projection: %+v", hits)
 	}
 	count, err := f.s.rdb.HGet(context.Background(), vecKey("t1", "book-page-42"), "access_count").Int()
-	if err != nil || count != 2 {
+	// Seed 1, plus one reinforcement per search; the same-ID update in between
+	// keeps the counter rather than resetting it.
+	if err != nil || count != 3 {
 		t.Fatalf("search reinforcement = %d, %v", count, err)
 	}
 }

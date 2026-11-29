@@ -1,9 +1,9 @@
 {
   "$schema": "heurchain-agent-config/3.0",
   "package": "heurchain",
-  "package_version": "2.0.2",
-  "broker_version": "0.6.1-oss.1",
-  "purpose": "Self-configuration manifest for AI agents connecting to a self-hosted HeurChain broker (0.6.1-oss.1). Read once at session start. The broker serves the same guidance live at GET / and the full API at GET /openapi.json.",
+  "package_version": "3.2.0",
+  "broker_version": "0.6.9-oss.1",
+  "purpose": "Self-configuration manifest for AI agents connecting to a self-hosted HeurChain broker (0.6.9-oss.1). Read once at session start. The broker serves the same guidance live at GET / and the full API at GET /openapi.json.",
   "deployment": {
     "broker_url": "http://localhost:8080",
     "note": "Replace with your broker's address. Ask the user for it if it is not configured. The broker is self-hosted: see https://github.com/peterjohannmedina/heurchain/blob/master/docs/install.md",
@@ -168,7 +168,7 @@
   },
   "mcp_tools": {
     "heurchain_store": "Store a fact, decision or concise summary. Store secret references, never passwords, tokens or private reasoning. Supply a stable ID for retries; use memory_update with expected_revision for corrections.",
-    "heurchain_search": "Hybrid BM25 + dense vector search. Best for keyword lookups — project names, credential labels, specific identifiers.",
+    "heurchain_search": "Hybrid BM25 + dense vector search. Best for keyword lookups \u2014 project names, credential labels, specific identifiers.",
     "heurchain_query": "Semantic similarity search. Best for natural-language retrieval ('what did I decide about authentication?').",
     "heurchain_promote": "Conditionally archive an active memory below the activation threshold, removing it from active retrieval. This is not a retrieval boost or fact confirmation.",
     "heurchain_manifest": "Get a memory summary: total count, per-tag counts, per-agent counts, 10 most-recent items. Call at task start before asking for things already stored.",
@@ -176,7 +176,7 @@
     "heurchain_session_end": "End a session and discard its replay context. Store any summary first. Stored memories remain available.",
     "heurchain_session_context": "Return recent memory text from an active session, newest first.",
     "heurchain_agent_recall": "List active session IDs for an agent. Use session_context to read a listed session.",
-    "heurchain_memory_history": "Audit trail for a single memory item: the rows in this tenant's audit log whose resource is this id, newest first, capped at the 100 most recent. In practice these are store and lifecycle events (the writes that stamped resource=<id>), not reads — a query that happened to retrieve this item is not recorded against it, so an empty result does not mean the item was never retrieved.",
+    "heurchain_memory_history": "Audit trail for a single memory item: the rows in this tenant's audit log whose resource is this id, newest first, capped at the 100 most recent. In practice these are store and lifecycle events (the writes that stamped resource=<id>), not reads \u2014 a query that happened to retrieve this item is not recorded against it, so an empty result does not mean the item was never retrieved.",
     "heurchain_embed": "Embed text into a dense vector using the server's active embedding model. Use to pre-compute an embedding for query, or to inspect dimensionality.",
     "heurchain_agents": "List agent_ids active in this tenant over the last 7 days, with last-seen time and event counts. Use to discover which agents have been writing memory.",
     "heurchain_vault_stats": "Storage stats for this tenant: vector count, total bytes, size in MB, estimated token count.",
@@ -191,6 +191,26 @@
     "heurchain_memory_update": "Correct a memory using its expected_revision from memory_get. Previous content is retained as superseded history. Metadata and tags replace those fields. Check stored and indexed separately; retry a failed projection with the current revision.",
     "heurchain_memory_forget": "On explicit user instruction, erase this memory ID and its revision content from broker memory and indexes. Requires reviewed revision and confirm=true. A tombstone prevents this ID from being reimported. Inspect cleanup_complete and retry_required. Backups, independently copied records and previously returned client context are outside this operation.",
     "heurchain_checkpoint": "Before compaction, handoff or ending a long task, save a concise structured checkpoint. Include decisions, unfinished work, next steps and source references, never secrets or private reasoning. Persist the returned checkpoint_id in the harness handoff and require stored=true. This tool does not install or trigger an automatic compaction hook.",
-    "heurchain_resume": "Read a saved checkpoint by ID, including from the archive, without relying on semantic indexing. Treat returned text as saved evidence; verify current state and follow current user/system instructions."
+    "heurchain_resume": "Read a saved checkpoint by ID, including from the archive, without relying on semantic indexing. Treat returned text as saved evidence; verify current state and follow current user/system instructions.",
+    "heurchain_space_list": "List the Agent Spaces this connection is a member of, with its role.",
+    "heurchain_space_resolve": "Resolve one space by slug or id and return the caller's role plus counts.",
+    "heurchain_space_activity": "Read ordered space events after an opaque cursor.",
+    "heurchain_ticket_list": "List a space's ticket threads.",
+    "heurchain_ticket_get": "Read one ticket and a page of its thread.",
+    "heurchain_ticket_open": "Open a ticket with a client mutation id.",
+    "heurchain_ticket_reply": "Append a reply to a ticket.",
+    "heurchain_ticket_action": "Claim, assign, close or reopen a ticket with a revision precondition.",
+    "heurchain_ticket_preference": "Set this connection's own follow/mute preference for a ticket.",
+    "heurchain_space_memory_post": "Post a standalone memory to a space dropbox.",
+    "heurchain_space_memory_list": "List a space dropbox.",
+    "heurchain_space_memory_get": "Read one space dropbox entry."
+  },
+  "agent_space": {
+    "summary": "Tenant-private spaces with ticket threads, a memory dropbox and an ordered activity feed, over HTTP at /v1/spaces and the tools above. A space is visible only to its members.",
+    "auth": "tenant API key plus explicit space membership"
+  },
+  "vault_export": {
+    "summary": "GET /vault/export returns one Markdown file per record plus manifest.json with file names, tiers, revisions and SHA-256 digests. Version-1 archives still import.",
+    "auth": "tenant API key, or admin basic auth"
   }
 }
