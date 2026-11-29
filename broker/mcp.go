@@ -15,9 +15,8 @@ package main
 //   POST /mcp/message      — send JSON-RPC requests; responses arrive on the SSE stream
 //   POST /mcp/sse          — stateless Streamable HTTP transport
 //
-// Each SSE connection is a session. Auth is validated once on connection;
-// subsequent tool calls reuse the session credentials via the same internal
-// httptest dispatch path used by the REST handlers.
+// Each SSE connection is a session. Every message revalidates credentials and
+// snapshots the caller role before dispatch through the REST handlers.
 
 import (
 	"bytes"
@@ -41,10 +40,14 @@ import (
 type mcpSession struct {
 	tenantID string
 	apiKey   string
-	readOnly bool
 	ch       chan string
 	ctx      context.Context
-	cancel   context.CancelFunc
+}
+
+type mcpPrincipal struct {
+	tenantID string
+	apiKey   string
+	readOnly bool
 }
 
 type mcpSessionHub struct {
@@ -138,8 +141,7 @@ func (s *Server) handleMCPSSE(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, "missing credentials", http.StatusUnauthorized)
 		return
 	}
-	keyID, err := validateAPIKey(r.Context(), s.rdb, s.db, tenantID, apiKey)
-	if err != nil {
+	if _, err := validateAPIKey(r.Context(), s.rdb, s.db, tenantID, apiKey); err != nil {
 		if writeAuthThrottled(w, err) {
 			return
 		}
@@ -169,10 +171,8 @@ func (s *Server) handleMCPSSE(w http.ResponseWriter, r *http.Request) {
 	sess := &mcpSession{
 		tenantID: tenantID,
 		apiKey:   apiKey,
-		readOnly: s.keyReadOnly(r.Context(), tenantID, keyID),
 		ch:       make(chan string, 64),
 		ctx:      sessCtx,
-		cancel:   sessCancel,
 	}
 	mcpHub.add(sessID, sess)
 	defer func() {
@@ -253,7 +253,7 @@ func (s *Server) handleMCPMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Re-read the role on every message so a mid-session downgrade takes effect.
-	sess.readOnly = s.keyReadOnly(r.Context(), sess.tenantID, keyID)
+	principal := mcpPrincipal{tenantID: tenantID, apiKey: key, readOnly: s.keyReadOnly(r.Context(), tenantID, keyID)}
 	var status string
 	if s.db.QueryRowContext(r.Context(), `SELECT status FROM tenants WHERE id = ?`, sess.tenantID).Scan(&status) != nil || status != "active" {
 		jsonError(w, "tenant suspended or cancelled", http.StatusForbidden)
@@ -275,7 +275,7 @@ func (s *Server) handleMCPMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp := s.dispatchMCP(r.Context(), sess, &req)
+	resp := s.dispatchMCP(r.Context(), principal, &req)
 	b, _ := json.Marshal(resp)
 	mcpHub.push(sessID, string(b))
 	w.WriteHeader(http.StatusAccepted)
@@ -283,7 +283,8 @@ func (s *Server) handleMCPMessage(w http.ResponseWriter, r *http.Request) {
 
 // ── Method dispatch ───────────────────────────────────────────────────────────
 
-func (s *Server) dispatchMCP(ctx context.Context, sess *mcpSession, req *rpcReq) rpcResp {
+func (s *Server) dispatchMCP(ctx context.Context, principal mcpPrincipal, req *rpcReq) rpcResp {
+	readOnly := principal.readOnly || s.maintenanceMode()
 	switch req.Method {
 	case "ping":
 		return rpcOK(req.ID, map[string]interface{}{})
@@ -307,12 +308,12 @@ func (s *Server) dispatchMCP(ctx context.Context, sess *mcpSession, req *rpcReq)
 			"protocolVersion": version,
 			"capabilities":    map[string]interface{}{"tools": map[string]interface{}{}},
 			"serverInfo":      map[string]interface{}{"name": "heurchain-mcp", "version": brokerVersion},
-			"instructions":    mcpServerInstructions(!sess.readOnly),
+			"instructions":    mcpServerInstructions(!readOnly),
 		})
 
 	case "tools/list":
 		tools := s.availableMCPTools()
-		if sess.readOnly {
+		if readOnly {
 			filtered := tools[:0:0]
 			for _, tool := range tools {
 				if name, _ := tool["name"].(string); mcpReadOnlyTool(name) {
@@ -331,7 +332,7 @@ func (s *Server) dispatchMCP(ctx context.Context, sess *mcpSession, req *rpcReq)
 		if err := json.Unmarshal(req.Params, &p); err != nil {
 			return rpcErr(req.ID, -32602, "invalid params")
 		}
-		result, toolErr := s.invokeMCPTool(ctx, sess, p.Name, p.Arguments)
+		result, toolErr := s.invokeMCPTool(ctx, principal, p.Name, p.Arguments)
 		if toolErr != nil {
 			return rpcOK(req.ID, map[string]interface{}{
 				"content": []map[string]string{{"type": "text", "text": toolErr.Error()}},
@@ -385,14 +386,12 @@ func mcpReadOnlyTool(tool string) bool {
 
 // invokeMCPTool dispatches a tool call to the corresponding HTTP handler via
 // httptest.NewRecorder — no network round-trip, full business-logic reuse.
-func (s *Server) invokeMCPTool(ctx context.Context, sess *mcpSession, tool string, args json.RawMessage) (json.RawMessage, error) {
-	// Defence in depth for the operator write fence. The MCP routes are fenced
-	// too, but tools are dispatched through synthetic requests inside this
-	// process, so this gate refuses mutating tools before any handler work.
+func (s *Server) invokeMCPTool(ctx context.Context, principal mcpPrincipal, tool string, args json.RawMessage) (json.RawMessage, error) {
+	// Fence decoded mutations before dispatching to the REST handler.
 	if s.mcpToolBlockedByMaintenance(tool) {
 		return nil, errors.New("maintenance in progress")
 	}
-	if sess.readOnly && !mcpReadOnlyTool(tool) {
+	if principal.readOnly && !mcpReadOnlyTool(tool) {
 		return nil, errors.New("this connection has read-only access")
 	}
 	// Each tool call gets a 30-second budget independent of the session lifetime.
@@ -401,13 +400,24 @@ func (s *Server) invokeMCPTool(ctx context.Context, sess *mcpSession, tool strin
 
 	// call constructs a fake HTTP request, invokes the handler, and returns the body.
 	call := func(method, path string, body []byte, handler http.HandlerFunc) (result json.RawMessage, err error) {
+		rec := httptest.NewRecorder()
+		var sink http.ResponseWriter = rec
+		var limited *mcpVaultRecorder
+		if tool == "heurchain_vault_export" {
+			limited = &mcpVaultRecorder{ResponseRecorder: rec}
+			sink = limited
+		}
 		// The synthetic HTTP transport must report an aborted stream as a tool error.
 		defer func() {
 			if cause := recover(); cause != nil {
 				if cause != http.ErrAbortHandler {
 					panic(cause)
 				}
-				result, err = nil, fmt.Errorf("tool %s response interrupted", tool)
+				if limited != nil && limited.overflow {
+					result, err = nil, errMCPVaultExportLimit
+				} else {
+					result, err = nil, fmt.Errorf("tool %s response interrupted", tool)
+				}
 			}
 		}()
 		var bodyR io.Reader
@@ -416,12 +426,11 @@ func (s *Server) invokeMCPTool(ctx context.Context, sess *mcpSession, tool strin
 		}
 		req := httptest.NewRequest(method, path, bodyR)
 		req = req.WithContext(callCtx)
-		req.Header.Set(s.config.Auth.APIKeyHeader, sess.apiKey)
-		req.Header.Set(s.config.Auth.TenantHeader, sess.tenantID)
+		req.Header.Set(s.config.Auth.APIKeyHeader, principal.apiKey)
+		req.Header.Set(s.config.Auth.TenantHeader, principal.tenantID)
 		req.Header.Set("Content-Type", "application/json")
 
-		rec := httptest.NewRecorder()
-		s.tenantStatusGuard(s.rpmGuard(handler))(rec, req)
+		s.tenantStatusGuard(s.rpmGuard(handler))(sink, req)
 
 		if rec.Code >= 400 {
 			var e struct {
@@ -477,7 +486,7 @@ func (s *Server) invokeMCPTool(ctx context.Context, sess *mcpSession, tool strin
 		if err := json.Unmarshal(args, &p); err != nil || p.ID == "" {
 			return nil, fmt.Errorf("id is required")
 		}
-		body, _ := json.Marshal(map[string]string{"doc_id": p.ID, "tenant_id": sess.tenantID})
+		body, _ := json.Marshal(map[string]string{"doc_id": p.ID, "tenant_id": principal.tenantID})
 		return call("POST", "/promote", body, s.handlePromote)
 
 	case "heurchain_manifest":
@@ -531,7 +540,7 @@ func (s *Server) invokeMCPTool(ctx context.Context, sess *mcpSession, tool strin
 	case "heurchain_agents":
 		// handleAgents reads tenant_id from the query string (admin/JWT-style auth);
 		// scope it to the session tenant.
-		return get("/agents?tenant_id="+url.QueryEscape(sess.tenantID), s.handleAgents)
+		return get("/agents?tenant_id="+url.QueryEscape(principal.tenantID), s.handleAgents)
 
 	// ── Vault ─────────────────────────────────────────────────────────────────
 	case "heurchain_vault_stats":
@@ -545,12 +554,12 @@ func (s *Server) invokeMCPTool(ctx context.Context, sess *mcpSession, tool strin
 
 	case "heurchain_vault_flush":
 		// handleVaultFlush reads tenant_id from the JSON body; inject the session tenant.
-		body, _ := json.Marshal(map[string]string{"tenant_id": sess.tenantID})
+		body, _ := json.Marshal(map[string]string{"tenant_id": principal.tenantID})
 		return call("POST", "/vault/flush-working-memory", body, s.handleVaultFlush)
 
 	case "heurchain_vault_export":
 		// handleVaultExport reads tenant_id from the query string and streams a zip.
-		return get("/vault/export?tenant_id="+url.QueryEscape(sess.tenantID), s.handleVaultExport)
+		return get("/vault/export?tenant_id="+url.QueryEscape(principal.tenantID), s.handleVaultExport)
 
 	// ── Cache ─────────────────────────────────────────────────────────────────
 	case "heurchain_cache_set":

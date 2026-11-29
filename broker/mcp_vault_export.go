@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/base64"
 	"fmt"
+	"net/http/httptest"
 )
 
 // mcpMaxVaultExportBytes caps the archive heurchain_vault_export returns inline.
@@ -10,19 +11,35 @@ import (
 // memory; larger tenants download GET /vault/export directly.
 const mcpMaxVaultExportBytes = 8 << 20
 
-// mcpVaultExportResult wraps the ZIP produced by handleVaultExport as an MCP
-// embedded resource. A ZIP is binary: carried in a "text" content item, every
-// byte that is not valid UTF-8 is replaced by U+FFFD when the response is
-// JSON-encoded, and the archive can no longer be opened.
-func mcpVaultExportResult(archive []byte) map[string]interface{} {
-	if len(archive) > mcpMaxVaultExportBytes {
-		return map[string]interface{}{
-			"content": []map[string]string{{"type": "text", "text": fmt.Sprintf(
-				"vault export is %d bytes, over the %d-byte limit for an MCP tool result; download it with GET /vault/export using the same API key and tenant",
-				len(archive), mcpMaxVaultExportBytes)}},
-			"isError": true,
-		}
+var errMCPVaultExportLimit = fmt.Errorf(
+	"vault export exceeds the %d-byte limit for an MCP tool result; download it with GET /vault/export using the same API key and tenant",
+	mcpMaxVaultExportBytes)
+
+// mcpVaultRecorder bounds the ZIP bytes as they are generated. The ZIP
+// writer propagates the first rejected write and stops the export.
+type mcpVaultRecorder struct {
+	*httptest.ResponseRecorder
+	overflow bool
+}
+
+func (w *mcpVaultRecorder) Write(p []byte) (int, error) {
+	if len(p) > mcpMaxVaultExportBytes-w.Body.Len() {
+		w.overflow = true
+		return 0, errMCPVaultExportLimit
 	}
+	return w.ResponseRecorder.Write(p)
+}
+
+func (w *mcpVaultRecorder) WriteString(s string) (int, error) {
+	if len(s) > mcpMaxVaultExportBytes-w.Body.Len() {
+		w.overflow = true
+		return 0, errMCPVaultExportLimit
+	}
+	return w.ResponseRecorder.WriteString(s)
+}
+
+// mcpVaultExportResult carries ZIP bytes in an MCP embedded resource.
+func mcpVaultExportResult(archive []byte) map[string]interface{} {
 	return map[string]interface{}{
 		"content": []map[string]interface{}{{
 			"type": "resource",

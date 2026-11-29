@@ -3,6 +3,7 @@ package main
 import (
 	"archive/zip"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -73,6 +75,9 @@ func (s seenIDs) add(id string) bool {
 func (s *Server) resolveVaultCaller(w http.ResponseWriter, r *http.Request, tenantID string) (string, bool) {
 	if key := s.requestAPIKey(r); key != "" {
 		if _, err := validateAPIKey(r.Context(), s.rdb, s.db, tenantID, key); err != nil {
+			if writeAuthThrottled(w, err) {
+				return "", false
+			}
 			jsonError(w, "unauthorized", http.StatusUnauthorized)
 			return "", false
 		}
@@ -200,13 +205,21 @@ func (s *Server) handleVaultExport(w http.ResponseWriter, r *http.Request) {
 	// socket writes and Redis work to the export window after authorization.
 	deadline := time.Now().Add(s.config.vaultExportWindow())
 	controller := http.NewResponseController(w)
-	err := controller.SetWriteDeadline(deadline)
-	if err != nil && !errors.Is(err, http.ErrNotSupported) {
+	deadlineErr := controller.SetWriteDeadline(deadline)
+	if deadlineErr != nil && !errors.Is(deadlineErr, http.ErrNotSupported) {
 		jsonError(w, "could not start vault export", http.StatusInternalServerError)
 		return
 	}
 	ctx, cancel := context.WithDeadline(r.Context(), deadline)
 	defer cancel()
+
+	manifest, err := newVaultManifest()
+	if err != nil {
+		log.Printf("vault export scratch error tenant=%s: %v", tenantID, err)
+		jsonError(w, "could not start vault export", http.StatusInternalServerError)
+		return
+	}
+	defer manifest.discard()
 
 	filename := fmt.Sprintf("%s-vault-%d.zip", tenantID, time.Now().Unix())
 	w.Header().Set("Content-Type", "application/zip")
@@ -215,27 +228,44 @@ func (s *Server) handleVaultExport(w http.ResponseWriter, r *http.Request) {
 
 	// Send the headers before the first Redis scan so a sparse keyspace
 	// cannot consume the reverse proxy's response-header timeout.
-	if err == nil {
+	if deadlineErr == nil {
 		w.WriteHeader(http.StatusOK)
 		if err := controller.Flush(); err != nil {
 			panic(http.ErrAbortHandler)
 		}
 	}
-	if err := s.streamVaultZIP(ctx, w, tenantID); err != nil {
-		log.Printf("vault export interrupted: request=%q error=%v", w.Header().Get("X-Request-ID"), err)
+	if err := s.streamVaultZIP(ctx, w, tenantID, manifest); err != nil {
+		if !errors.Is(err, errMCPVaultExportLimit) {
+			log.Printf("vault export interrupted: request=%q error=%v", w.Header().Get("X-Request-ID"), err)
+		}
 		// A response that already started cannot change status. Abort its
 		// HTTP stream so clients also see a transport error.
 		panic(http.ErrAbortHandler)
 	}
 }
 
-func (s *Server) streamVaultZIP(ctx context.Context, out io.Writer, tenantID string) error {
-	archive := zip.NewWriter(out)
-	manifest, err := newVaultManifest()
+// Each operation gets a private directory on disk. Compose points the parent
+// at the broker's writable data volume, including for existing installations.
+func createVaultScratch(pattern string) (*os.File, error) {
+	dir, err := os.MkdirTemp(os.Getenv("HEURCHAIN_VAULT_SCRATCH_DIR"), "heurchain-vault-*")
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer manifest.discard()
+	file, err := os.CreateTemp(dir, pattern)
+	if err != nil {
+		_ = os.Remove(dir)
+	}
+	return file, err
+}
+
+func discardVaultScratch(file *os.File) {
+	_ = file.Close()
+	_ = os.Remove(file.Name())
+	_ = os.Remove(filepath.Dir(file.Name()))
+}
+
+func (s *Server) streamVaultZIP(ctx context.Context, out io.Writer, tenantID string, manifest *vaultManifest) error {
+	archive := zip.NewWriter(out)
 
 	seen := seenIDs{}
 	names := vaultEntryNames{}
@@ -1025,35 +1055,47 @@ func (s *Server) handleVaultImport(w http.ResponseWriter, r *http.Request) {
 	}
 	setCORSHeaders(w)
 
-	// Like export, a restore outlives the ordinary API budget: the server's
-	// absolute ReadTimeout covers the whole upload and its WriteTimeout runs
-	// through the sequential re-embed loop. Extend both, and bound the work,
-	// to the vault window once the caller is authorized.
-	deadline := time.Now().Add(s.config.vaultExportWindow())
+	var exists int
+	switch err := s.db.QueryRowContext(r.Context(), `SELECT 1 FROM tenants WHERE id = ?`, tenantID).Scan(&exists); {
+	case errors.Is(err, sql.ErrNoRows):
+		jsonError(w, "unknown tenant", http.StatusNotFound)
+		return
+	case err != nil:
+		log.Printf("vault import tenant lookup failed tenant=%s: %v", tenantID, err)
+		jsonError(w, "could not verify restore target", http.StatusServiceUnavailable)
+		return
+	}
+
+	// End upload and restore work before the socket write deadline so a
+	// client still connected can receive a partial receipt.
+	window := s.config.vaultExportWindow()
+	reserve := window / 5
+	if reserve > 2*time.Second {
+		reserve = 2 * time.Second
+	}
+	deadline := time.Now().Add(window)
+	workDeadline := deadline.Add(-reserve)
 	controller := http.NewResponseController(w)
-	for _, set := range []func(time.Time) error{controller.SetReadDeadline, controller.SetWriteDeadline} {
-		if err := set(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {
+	readErr := controller.SetReadDeadline(workDeadline)
+	writeErr := controller.SetWriteDeadline(deadline)
+	for _, err := range []error{readErr, writeErr} {
+		if err != nil && !errors.Is(err, http.ErrNotSupported) {
 			jsonError(w, "could not start vault import", http.StatusInternalServerError)
 			return
 		}
 	}
-	ctx, cancel := context.WithDeadline(r.Context(), deadline)
+	ctx, cancel := context.WithDeadline(r.Context(), workDeadline)
 	defer cancel()
 
-	// Stream the upload to a temp file so we never buffer the whole archive in
-	// memory; zip.NewReader needs random access (io.ReaderAt + size).
+	// zip.NewReader needs random access. Spool the capped upload on disk.
 	r.Body = http.MaxBytesReader(w, r.Body, maxVaultImportBytes)
-	tmp, err := os.CreateTemp("", "vault-import-*.zip")
+	tmp, err := createVaultScratch("vault-import-*.zip")
 	if err != nil {
 		log.Printf("vault import temp file error tenant=%s: %v", tenantID, err)
 		jsonError(w, "import failed", http.StatusInternalServerError)
 		return
 	}
-	tmpName := tmp.Name()
-	defer func() {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-	}()
+	defer discardVaultScratch(tmp)
 
 	size, err := io.Copy(tmp, r.Body)
 	if err != nil {
@@ -1083,13 +1125,10 @@ func (s *Server) handleVaultImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.auditAction(r, tenantID, "admin", "vault.import", "", true, "admin basic auth")
-
-	var imported, skipped, failed int
-	limitReached := false
+	var imported, skipped, failed, unconfirmed int
 	for _, f := range zr.File {
-		if err := ctx.Err(); err != nil {
-			return
+		if ctx.Err() != nil {
+			break
 		}
 		if f.FileInfo().IsDir() || !strings.HasSuffix(f.Name, ".md") {
 			continue
@@ -1119,7 +1158,13 @@ func (s *Server) handleVaultImport(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Skip duplicates already present in active working memory.
-		if exists, _ := s.rdb.SIsMember(ctx, vecSetKey(tenantID), rec.ID).Result(); exists {
+		exists, err := s.rdb.SIsMember(ctx, vecSetKey(tenantID), rec.ID).Result()
+		if err != nil {
+			log.Printf("vault import duplicate check failed tenant=%s id=%s: %v", tenantID, rec.ID, err)
+			failed++
+			continue
+		}
+		if exists {
 			skipped++
 			continue
 		}
@@ -1245,9 +1290,17 @@ func (s *Server) handleVaultImport(w http.ResponseWriter, r *http.Request) {
 
 		// Share lifecycle and projection serialization with ordinary writes and
 		// forget, so an in-flight import cannot recreate a deleted projection.
+		if ctx.Err() != nil {
+			break
+		}
 		storeErr, indexErr := s.storeWithIndexes(ctx, tenantID, sv)
 		if err := storeErr; err != nil {
 			log.Printf("vault import storeVec error tenant=%s id=%s: %v", tenantID, rec.ID, err)
+			if ctx.Err() != nil {
+				// The Redis command may have reached the server before cancellation.
+				unconfirmed++
+				break
+			}
 			failed++
 			continue
 		}
@@ -1258,29 +1311,45 @@ func (s *Server) handleVaultImport(w http.ResponseWriter, r *http.Request) {
 		imported++
 	}
 
-	// Record a usage event so the audit trail reflects the import. Imported
-	// records are billed as stores ('import' is not in the usage_events
-	// event_type CHECK constraint — using 'store' avoids a schema migration
-	// and a runtime INSERT failure).
-	if _, dbErr := s.db.ExecContext(ctx,
-		`INSERT INTO usage_events (tenant_id, event_type, vectors_stored) VALUES (?, 'store', ?)`,
-		tenantID, imported); dbErr != nil {
-		log.Printf("usage_events write failed tenant=%s: %v", tenantID, dbErr)
-	}
-
-	log.Printf("vault import tenant=%s imported=%d skipped=%d failed=%d limit_reached=%t",
-		tenantID, imported, skipped, failed, limitReached)
+	workErr := ctx.Err()
 	resp := map[string]interface{}{
 		"imported": imported,
 		"skipped":  skipped,
 		"failed":   failed,
 	}
-	if limitReached {
-		// Partial import is reported as success-with-truncation rather than an
-		// error: the records already written are real and the caller needs to
-		// know where it stopped.
-		resp["limit_reached"] = true
-		resp["message"] = "vector limit reached; import stopped early"
+	if unconfirmed > 0 {
+		resp["unconfirmed"] = unconfirmed
+	}
+	interruption := ""
+	if workErr != nil {
+		interruption = workErr.Error()
+		resp["interruption"] = interruption
+	}
+	details := fmt.Sprintf("admin basic auth; imported=%d skipped=%d failed=%d unconfirmed=%d",
+		imported, skipped, failed, unconfirmed)
+	if interruption != "" {
+		details += "; interruption=" + interruption
+	}
+	log.Printf("vault import tenant=%s %s", tenantID, details)
+
+	// Persist the partial outcome even when the request context is gone.
+	accountCtx, cancelAccounting := context.WithTimeout(context.WithoutCancel(r.Context()), reserve/2)
+	defer cancelAccounting()
+	s.auditAction(r.WithContext(accountCtx), tenantID, "admin", "vault.import", "", workErr == nil && failed == 0, details)
+	if imported > 0 {
+		if _, err := s.db.ExecContext(accountCtx,
+			`INSERT INTO usage_events (tenant_id, event_type, vectors_stored) VALUES (?, 'store', ?)`,
+			tenantID, imported); err != nil {
+			log.Printf("usage_events write failed tenant=%s: %v", tenantID, err)
+		}
+	}
+	if workErr != nil {
+		status := http.StatusServiceUnavailable
+		if errors.Is(workErr, context.DeadlineExceeded) {
+			status = http.StatusGatewayTimeout
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(status)
 	}
 	respondJSON(w, resp)
 }

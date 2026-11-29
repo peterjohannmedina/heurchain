@@ -688,7 +688,7 @@ func TestSpaceAcceptanceMCPRevocationAndCursorParity(t *testing.T) {
 		f.openTicket(keyOwner, "mcp", fmt.Sprintf("t%d", i), fmt.Sprintf("mcp-open-%d", i))
 	}
 	ctx := context.Background()
-	sess := &mcpSession{tenantID: "t1", apiKey: keyClaude}
+	sess := mcpPrincipal{tenantID: "t1", apiKey: keyClaude}
 
 	// Page the feed over MCP and over HTTP with the same limit; same seqs, same cursors.
 	var mcpSeqs, httpSeqs []float64

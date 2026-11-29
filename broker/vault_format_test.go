@@ -421,7 +421,7 @@ func TestVaultExportIncludesRecordDemotedBetweenListings(t *testing.T) {
 	s.rdb.AddHook(hook)
 
 	var out bytes.Buffer
-	if err := s.streamVaultZIP(ctx, &out, "t1"); err != nil {
+	if err := streamTestVaultZIP(t, s, ctx, &out, "t1"); err != nil {
 		t.Fatal(err)
 	}
 	zr, err := zip.NewReader(bytes.NewReader(out.Bytes()), int64(out.Len()))

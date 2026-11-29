@@ -348,6 +348,10 @@ func removeBM25Index(ctx context.Context, rdb *redis.Client, tenantID, docID str
 }
 
 var bm25MoveScript = redis.NewScript(`
+local floor = tonumber(ARGV[7])
+if floor > 0 and (redis.call('SCARD', KEYS[3]) <= floor or redis.call('SISMEMBER', KEYS[3], ARGV[1]) == 0) then
+  return 0
+end
 local fields = redis.call('HGETALL', KEYS[1])
 local docID = ARGV[1]
 local dfPrefix, tfPrefix, postingPrefix = ARGV[2], ARGV[3], ARGV[4]
@@ -401,6 +405,10 @@ return 1
 // same script as the active-set removal, so a successful vault transition
 // cannot leave a lexical result behind.
 func moveActiveToVault(ctx context.Context, rdb *redis.Client, tenantID, docID string) (bool, error) {
+	return moveActiveToVaultWithFloor(ctx, rdb, tenantID, docID, 0)
+}
+
+func moveActiveToVaultWithFloor(ctx context.Context, rdb *redis.Client, tenantID, docID string, floor int) (bool, error) {
 	keys := []string{
 		vecKey(tenantID, docID),
 		fmt.Sprintf("tenant:%s:vault:%s", tenantID, docID),
@@ -418,6 +426,7 @@ func moveActiveToVault(ctx context.Context, rdb *redis.Client, tenantID, docID s
 		bm25PostingsPrefix(tenantID),
 		time.Now().UnixMilli(),
 		semanticMember(tenantID, docID),
+		floor,
 	}
 	result, err := bm25MoveScript.Run(ctx, rdb, keys, args...).Int()
 	if err != nil {

@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -133,7 +135,7 @@ func TestMCPToolsBlockedByMaintenance(t *testing.T) {
 // lookup touches a database or Redis that a minimal server does not have.
 func TestInvokeMCPToolRefusesWritesDuringMaintenance(t *testing.T) {
 	s := &Server{config: &Config{MaintenanceMode: true}}
-	sess := &mcpSession{tenantID: "t1", apiKey: "key"}
+	sess := mcpPrincipal{tenantID: "t1", apiKey: "key"}
 	for _, tool := range []string{"heurchain_store", "heurchain_memory_forget"} {
 		_, err := s.invokeMCPTool(context.Background(), sess, tool, json.RawMessage(`{"text":"x"}`))
 		if err == nil || err.Error() != "maintenance in progress" {
@@ -142,35 +144,137 @@ func TestInvokeMCPToolRefusesWritesDuringMaintenance(t *testing.T) {
 	}
 }
 
-// The /mcp/sse route composes maintenanceFence(handleMCPSSE), same as
-// /mcp/message. A POST — the Streamable HTTP half, which reaches invokeMCPTool
-// and can write — is refused with 503 before the handler runs. A GET passes the
-// fence, because an open SSE stream must survive the window; the handler then
-// stops at its own missing-credentials check, which is what this asserts (a
-// real stream needs Redis and SQLite fixtures and would block).
-func TestMaintenanceFenceCoversMCPSSERoute(t *testing.T) {
-	cfg, err := loadConfig(writeCfg(t, "maintenance_mode: true\n"))
+func TestMaintenancePublicRoutesAllowReadsAndBlockMutations(t *testing.T) {
+	s := newRecallFixture(t).s
+	router := brokerRoutes(s)
+	send := func(path, body string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, newMCPFixtureRequest(path, body))
+		return w
+	}
+	prepared := send("/memory/checkpoint", `{"id":"saved-cp","agent_id":"agent-1","summary":"A maintenance fixture"}`)
+	if prepared.Code != http.StatusOK {
+		t.Fatalf("checkpoint setup: %d %s", prepared.Code, prepared.Body)
+	}
+	s.config.MaintenanceMode = true
+	resume := send("/memory/resume", `{"id":"saved-cp"}`)
+	if resume.Code != http.StatusOK || !strings.Contains(resume.Body.String(), "A maintenance fixture") {
+		t.Fatalf("REST resume: %d %s", resume.Code, resume.Body)
+	}
+	if w := send("/memory/forget", `{"id":"saved-cp"}`); w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") == "" {
+		t.Fatalf("REST mutation: %d %s", w.Code, w.Body)
+	}
+
+	legacyPath, events := openMCPFixtureSession(t, router)
+	for _, tc := range []struct{ method, params, want string }{
+		{"initialize", `{}`, "serverInfo"},
+		{"tools/list", `{}`, "heurchain_resume"},
+		{"tools/call", `{"name":"heurchain_resume","arguments":{"id":"saved-cp"}}`, "A maintenance fixture"},
+		{"tools/call", `{"name":"heurchain_store","arguments":{"id":"maintenance-fixture","text":"synthetic memory"}}`, "maintenance in progress"},
+	} {
+		rpc := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":%q,"params":%s}`, tc.method, tc.params)
+		httpResult := send("/mcp/sse", rpc)
+		if httpResult.Code != http.StatusOK || !strings.Contains(httpResult.Body.String(), tc.want) {
+			t.Fatalf("HTTP %s: %d %s", tc.method, httpResult.Code, httpResult.Body)
+		}
+		if tc.method == "tools/list" && strings.Contains(httpResult.Body.String(), "heurchain_store") {
+			t.Fatalf("maintenance advertised a mutating tool: %s", httpResult.Body)
+		}
+		legacy := send(legacyPath, rpc)
+		if legacy.Code != http.StatusAccepted {
+			t.Fatalf("SSE dispatch %s: %d %s", tc.method, legacy.Code, legacy.Body)
+		}
+		if result := readMCPFixtureEvent(t, events); !strings.Contains(result, tc.want) {
+			t.Fatalf("SSE %s: %s", tc.method, result)
+		}
+	}
+	if present := s.rdb.Exists(context.Background(), vecKey("t1", "maintenance-fixture")).Val(); present != 0 {
+		t.Fatal("maintenance mutation stored a record")
+	}
+}
+
+func TestMCPLegacyConcurrentReadRequestsUseCurrentRole(t *testing.T) {
+	s := newRecallFixture(t).s
+	router := brokerRoutes(s)
+	path, events := openMCPFixtureSession(t, router)
+	const requests = 8
+	for _, role := range []string{"tenant", spaceReadOnlyRole} {
+		if _, err := s.db.Exec(`UPDATE api_keys SET role=? WHERE id=1`, role); err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for i := 1; i <= requests; i++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				<-start
+				rpc := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/list"}`, id)
+				w := httptest.NewRecorder()
+				router.ServeHTTP(w, newMCPFixtureRequest(path, rpc))
+				if w.Code != http.StatusAccepted {
+					t.Errorf("dispatch %d: %d %s", id, w.Code, w.Body)
+				}
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+		ids := map[int]bool{}
+		for i := 0; i < requests; i++ {
+			body := readMCPFixtureEvent(t, events)
+			var reply struct{ ID int }
+			if err := json.Unmarshal([]byte(body), &reply); err != nil || reply.ID < 1 || reply.ID > requests || ids[reply.ID] {
+				t.Fatalf("unexpected reply id %d: %v", reply.ID, err)
+			}
+			ids[reply.ID] = true
+			if strings.Contains(body, "heurchain_store") != (role == "tenant") || !strings.Contains(body, "heurchain_resume") {
+				t.Errorf("unexpected tools for role %s", role)
+			}
+		}
+	}
+}
+
+func newMCPFixtureRequest(path, body string) *http.Request {
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("X-HeurChain-API-Key", "test-key")
+	req.Header.Set("X-HeurChain-Tenant", "t1")
+	return req
+}
+
+func openMCPFixtureSession(t *testing.T, router http.Handler) (string, *bufio.Scanner) {
+	t.Helper()
+	server := httptest.NewServer(router)
+	t.Cleanup(server.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/mcp/sse", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{config: cfg}
-	h := s.maintenanceFence(s.handleMCPSSE)
+	req.Header = newMCPFixtureRequest("/mcp/sse", "").Header
+	resp, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("open SSE: %d", resp.StatusCode)
+	}
+	events := bufio.NewScanner(resp.Body)
+	return readMCPFixtureEvent(t, events), events
+}
 
-	w := httptest.NewRecorder()
-	h(w, httptest.NewRequest(http.MethodPost, "/mcp/sse",
-		strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call"}`)))
-	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "maintenance in progress") {
-		t.Fatalf("POST /mcp/sse during maintenance: %d %s", w.Code, w.Body.String())
+func readMCPFixtureEvent(t *testing.T, events *bufio.Scanner) string {
+	t.Helper()
+	for events.Scan() {
+		if data, ok := strings.CutPrefix(events.Text(), "data: "); ok {
+			return data
+		}
 	}
-
-	w = httptest.NewRecorder()
-	h(w, httptest.NewRequest(http.MethodGet, "/mcp/sse", nil))
-	if w.Code == http.StatusServiceUnavailable {
-		t.Fatalf("GET /mcp/sse refused by the fence: %d %s", w.Code, w.Body.String())
-	}
-	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("GET /mcp/sse did not reach the handler's auth check: %d %s", w.Code, w.Body.String())
-	}
+	t.Fatalf("no SSE data: %v", events.Err())
+	return ""
 }
 
 func TestIndexOutboxDepth(t *testing.T) {

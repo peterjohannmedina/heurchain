@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -122,5 +124,55 @@ func TestDemoteMinWorkingSetDefaultsOn(t *testing.T) {
 	}
 	if consolidationCfg.DemoteMinWorkingSet != defaultDemoteMinWorkingSet {
 		t.Errorf("built-in consolidation config has floor %d, want %d", consolidationCfg.DemoteMinWorkingSet, defaultDemoteMinWorkingSet)
+	}
+}
+
+func TestRankCutSkipsDriftedActiveSet(t *testing.T) {
+	rdb := newTestRedis(t)
+	ctx := context.Background()
+	seedRankCutTenant(t, rdb, 10)
+	rankCutConfig(t, 10)
+	if err := rdb.SAdd(ctx, vecSetKey("t1"), "stale-a", "stale-b", "stale-c").Err(); err != nil {
+		t.Fatal(err)
+	}
+	n, err := consolidateTenantRanked(ctx, rdb, "t1")
+	if n != 0 || !errors.Is(err, errRankSweepSkipped) {
+		t.Fatalf("moved=%d error=%v", n, err)
+	}
+	for i := 0; i < 10; i++ {
+		id := fmt.Sprintf("doc-%03d", i)
+		if rdb.Exists(ctx, vecKey("t1", id)).Val() != 1 {
+			t.Fatalf("live record %s was demoted", id)
+		}
+	}
+}
+
+func TestConcurrentRankCutsPreserveWorkingSetFloor(t *testing.T) {
+	rdb := newTestRedis(t)
+	ctx := context.Background()
+	const total, floor = 40, 33
+	seedRankCutTenant(t, rdb, total)
+	rankCutConfig(t, floor)
+	var wg sync.WaitGroup
+	counts := make(chan int, 8)
+	for i := 0; i < cap(counts); i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			n, err := consolidateTenantRanked(ctx, rdb, "t1")
+			if err != nil && !errors.Is(err, errRankSweepSkipped) {
+				t.Errorf("sweep: %v", err)
+			}
+			counts <- n
+		}()
+	}
+	wg.Wait()
+	close(counts)
+	moved := 0
+	for n := range counts {
+		moved += n
+	}
+	if active := rdb.SCard(ctx, vecSetKey("t1")).Val(); active != floor || moved != total-floor {
+		t.Fatalf("active=%d reported moved=%d", active, moved)
 	}
 }

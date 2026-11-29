@@ -174,7 +174,7 @@ func TestSpaceHardeningThreadPagination(t *testing.T) {
 
 	// The MCP tool pages the same way and yields the same sequence.
 	ctx := context.Background()
-	sess := &mcpSession{tenantID: "t1", apiKey: keyOwner}
+	sess := mcpPrincipal{tenantID: "t1", apiKey: keyOwner}
 	mcpSeqs := traverse(func(cursor string) map[string]interface{} {
 		args := map[string]interface{}{"space": "long", "ticket": tid, "limit": 64}
 		if cursor != "" {

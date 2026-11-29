@@ -71,7 +71,7 @@ func TestReadsHideResurrectedForgottenMemory(t *testing.T) {
 		onlyKeep("/search retrieval_mode="+mode, ids)
 	}
 
-	session := &mcpSession{apiKey: "test-key", tenantID: "t1"}
+	session := mcpPrincipal{apiKey: "test-key", tenantID: "t1"}
 	for _, tool := range []string{"heurchain_search", "heurchain_query"} {
 		data, err := f.s.invokeMCPTool(ctx, session, tool, json.RawMessage(`{"text":"`+phrase+`"}`))
 		if err != nil {

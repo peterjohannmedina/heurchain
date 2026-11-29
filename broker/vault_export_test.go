@@ -327,16 +327,66 @@ func TestVaultExportDoesNotFinalizeAnInterruptedScan(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	var output bytes.Buffer
-	if err := s.streamVaultZIP(ctx, &output, "synthetic"); !errors.Is(err, context.Canceled) {
+	if err := streamTestVaultZIP(t, s, ctx, &output, "synthetic"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled export returned %v", err)
 	}
 	if err := s.rdb.Set(context.Background(), vecKey("synthetic", "wrong-type"), "invalid", 0).Err(); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.streamVaultZIP(context.Background(), &output, "synthetic"); err == nil {
+	if err := streamTestVaultZIP(t, s, context.Background(), &output, "synthetic"); err == nil {
 		t.Fatal("incomplete Redis scan reported success")
 	}
 	if _, err := zip.NewReader(bytes.NewReader(output.Bytes()), int64(output.Len())); err == nil {
 		t.Fatal("failed scan finalized a ZIP")
+	}
+}
+
+func streamTestVaultZIP(t *testing.T, s *Server, ctx context.Context, out io.Writer, tenant string) error {
+	t.Helper()
+	manifest, err := newVaultManifest()
+	if err != nil {
+		return err
+	}
+	defer manifest.discard()
+	return s.streamVaultZIP(ctx, out, tenant, manifest)
+}
+
+func TestVaultScratchIsPrivateAndCleanedUp(t *testing.T) {
+	parent := t.TempDir()
+	t.Setenv("HEURCHAIN_VAULT_SCRATCH_DIR", parent)
+	f, err := createVaultScratch("fixture-*.zip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer discardVaultScratch(f)
+	dir := filepath.Dir(f.Name())
+	if filepath.Dir(dir) != parent {
+		t.Fatalf("scratch directory %q is outside %q", dir, parent)
+	}
+	for path, mode := range map[string]os.FileMode{f.Name(): 0o600, dir: 0o700} {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != mode {
+			t.Fatalf("mode %o, want %o", info.Mode().Perm(), mode)
+		}
+	}
+	discardVaultScratch(f)
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("scratch cleanup: %v", err)
+	}
+}
+
+func TestVaultExportReportsAuthContention(t *testing.T) {
+	s := newRecallFixture(t).s
+	key := seedThrottleKeys(t, s)
+	fillAuthSlots(withAuthSlots(t, 1, 20*time.Millisecond))
+	req := httptest.NewRequest(http.MethodGet, "/vault/export?tenant_id=t1", nil)
+	req.Header.Set(s.config.Auth.APIKeyHeader, key)
+	rec := httptest.NewRecorder()
+	brokerRoutes(s).ServeHTTP(rec, req)
+	if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("status=%d Retry-After=%q", rec.Code, rec.Header().Get("Retry-After"))
 	}
 }

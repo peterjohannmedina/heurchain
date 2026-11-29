@@ -106,6 +106,7 @@ func scanActivations(ctx context.Context, rdb *redis.Client, tenantID string, li
 	h := candidateHeap{}
 	heap.Init(&h)
 	scanned := 0
+	seen := seenIDs{}
 	var cursor uint64
 	const pageSize = int64(200)
 
@@ -124,22 +125,27 @@ func scanActivations(ctx context.Context, rdb *redis.Client, tenantID string, li
 		if len(ids) > 0 {
 			pipe := rdb.Pipeline()
 			cmds := make([]*redis.SliceCmd, len(ids))
+			hasEmbedding := make([]*redis.BoolCmd, len(ids))
 			for i, id := range ids {
 				// Only the three fields activation needs — HGetAll would pull
 				// the embedding (~9.5 KB each) for every document in the
 				// corpus. HMGet returns positional values, nil when absent.
-				cmds[i] = pipe.HMGet(ctx, vecKey(tenantID, id), "created_at", "access_count", "namespace")
+				key := vecKey(tenantID, id)
+				cmds[i] = pipe.HMGet(ctx, key, "created_at", "access_count", "namespace")
+				hasEmbedding[i] = pipe.HExists(ctx, key, "embedding")
 			}
-			_, _ = pipe.Exec(ctx)
+			if _, err := pipe.Exec(ctx); err != nil {
+				return h, scanned, fmt.Errorf("read activation page: %w", err)
+			}
 
 			for i, id := range ids {
-				vals, err := cmds[i].Result()
-				if err != nil || len(vals) < 3 {
+				if !seen.add(id) {
 					continue
 				}
+				vals := cmds[i].Val()
 				createdAt, ok := parseCreatedAt(asString(vals[0]))
-				if !ok {
-					continue // undateable; never demote what cannot be scored
+				if !ok || !hasEmbedding[i].Val() {
+					return h, scanned, fmt.Errorf("active record %s has missing or unreadable fields", id)
 				}
 				age := time.Since(createdAt).Seconds()
 				if age < 0 {
@@ -236,6 +242,13 @@ func consolidateTenantRanked(ctx context.Context, rdb *redis.Client, tenantID st
 		return 0, nil
 	}
 
+	floor := consolidationCfg.DemoteMinWorkingSet
+	if floor > 0 && total <= int64(floor) {
+		consolidationMetrics.rankFloorHeld.Add(1)
+		return 0, nil
+	}
+	// Use cardinality only to size the heap. The cut is authorized by the
+	// complete scan and checked again at each atomic Redis move.
 	want := int(float64(total) * consolidationCfg.DemoteFraction)
 	if want > consolidationCfg.DemoteFloor {
 		log.Printf("consolidation: tenant %s demote count %d exceeds cap %d; capping",
@@ -244,25 +257,6 @@ func consolidateTenantRanked(ctx context.Context, rdb *redis.Client, tenantID st
 	}
 	if want <= 0 {
 		return 0, nil // corpus too small for the fraction to select anything
-	}
-
-	// Working-set floor. The fraction is taken from what is still active, so
-	// without a floor each sweep removes the same share of what the previous
-	// one left and an idle tenant drains to a handful of records. Clamp the
-	// cut so the active set never falls below the configured minimum; a
-	// tenant already at or under it is left alone entirely.
-	if floor := consolidationCfg.DemoteMinWorkingSet; floor > 0 {
-		allowed := int(total) - floor
-		if allowed <= 0 {
-			consolidationMetrics.rankFloorHeld.Add(1)
-			return 0, nil
-		}
-		if want > allowed {
-			log.Printf("consolidation: tenant %s demote count %d would leave fewer than %d active; limiting to %d",
-				tenantID, want, floor, allowed)
-			consolidationMetrics.rankFloorHeld.Add(1)
-			want = allowed
-		}
 	}
 
 	h, scanned, err := scanActivations(ctx, rdb, tenantID, want)
@@ -280,23 +274,22 @@ func consolidateTenantRanked(ctx context.Context, rdb *redis.Client, tenantID st
 		}
 		return 0, fmt.Errorf("%w: ranking incomplete: %v", errRankSweepSkipped, err)
 	}
-	if h.Len() == 0 {
+	current, err := rdb.SCard(ctx, vecSetKey(tenantID)).Result()
+	if ctx.Err() != nil {
 		return 0, nil
 	}
+	if err != nil || int64(scanned) != total || current != total {
+		consolidationMetrics.rankIncomplete.Add(1)
+		return 0, fmt.Errorf("%w: expected %d active records, validated %d, current cardinality %d (error: %v)",
+			errRankSweepSkipped, total, scanned, current, err)
+	}
 
-	// SCARD counts set members; scanned counts documents whose hash actually
-	// resolved with a readable created_at. A large gap means the set has
-	// drifted from the hashes — SREM without DEL, or vice versa — so `want`
-	// was computed against a population that does not exist, and demoting
-	// bottom-N of a partial view would cut deeper than the configured
-	// fraction. Skip rather than guess.
-	if scanned < want {
-		log.Printf("consolidation: tenant %s scanned %d usable docs but SCARD reported %d (want %d) — skipping sweep; vecs set may be stale",
-			tenantID, scanned, total, want)
-		if ctx.Err() != nil {
-			return 0, nil
+	if floor > 0 && want > scanned-floor {
+		consolidationMetrics.rankFloorHeld.Add(1)
+		want = scanned - floor
+		for h.Len() > want {
+			heap.Pop(&h)
 		}
-		return 0, fmt.Errorf("%w: scanned %d usable docs, want %d; vecs set may be stale", errRankSweepSkipped, scanned, want)
 	}
 
 	demoted := 0
@@ -310,8 +303,12 @@ func consolidateTenantRanked(ctx context.Context, rdb *redis.Client, tenantID st
 				c.docID, tenantID, c.activation, c.namespace, c.accessCnt)
 			continue
 		}
-		if err := vaultDoc(ctx, rdb, tenantID, c.docID); err != nil {
+		moved, err := vaultDocWithFloor(ctx, rdb, tenantID, c.docID, floor)
+		if err != nil {
 			log.Printf("consolidation: promotion failed %s/%s: %v", tenantID, c.docID, err)
+			continue
+		}
+		if !moved {
 			continue
 		}
 		log.Printf("consolidation: promoted doc %s for tenant %s (rank-cut, A_i=%.4f, ac=%d, %d/%d of corpus)",
@@ -327,7 +324,12 @@ func consolidateTenantRanked(ctx context.Context, rdb *redis.Client, tenantID st
 // the fields ranking fetched: ranking pulls three fields, and writing only
 // those to the vault would silently discard the embedding, text, tags, and
 // metadata — the entire document.
-func vaultDoc(ctx context.Context, rdb *redis.Client, tenantID, docID string) (err error) {
+func vaultDoc(ctx context.Context, rdb *redis.Client, tenantID, docID string) error {
+	_, err := vaultDocWithFloor(ctx, rdb, tenantID, docID, 0)
+	return err
+}
+
+func vaultDocWithFloor(ctx context.Context, rdb *redis.Client, tenantID, docID string, floor int) (moved bool, err error) {
 	unlock := lockMemoryTenant(tenantID)
 	defer unlock()
 	defer func() {
@@ -335,12 +337,9 @@ func vaultDoc(ctx context.Context, rdb *redis.Client, tenantID, docID string) (e
 			consolidationMetrics.promotionFailures.Add(1)
 		}
 	}()
-	moved, err := moveActiveToVault(ctx, rdb, tenantID, docID)
-	if err != nil {
-		return err
-	}
-	if !moved {
-		return nil // already gone; nothing to move
+	moved, err = moveActiveToVaultWithFloor(ctx, rdb, tenantID, docID, floor)
+	if err != nil || !moved {
+		return moved, err
 	}
 	consolidationMetrics.promotions.Add(1)
 
@@ -352,5 +351,5 @@ func vaultDoc(ctx context.Context, rdb *redis.Client, tenantID, docID string) (e
 		consolidationMetrics.qdrantDeleteFailures.Add(1)
 		log.Printf("consolidation: semantic index reconciliation failed tenant=%s doc=%s: %v", tenantID, docID, err)
 	}
-	return nil
+	return true, nil
 }

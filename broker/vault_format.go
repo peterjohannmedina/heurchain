@@ -421,7 +421,7 @@ type vaultManifest struct {
 }
 
 func newVaultManifest() (*vaultManifest, error) {
-	spool, err := os.CreateTemp("", "vault-export-manifest-*.jsonl")
+	spool, err := createVaultScratch("vault-export-manifest-*.jsonl")
 	if err != nil {
 		return nil, fmt.Errorf("create manifest spool: %w", err)
 	}
@@ -430,9 +430,7 @@ func newVaultManifest() (*vaultManifest, error) {
 
 // discard releases the spool. Safe to call after writeTo.
 func (m *vaultManifest) discard() {
-	name := m.spool.Name()
-	_ = m.spool.Close()
-	_ = os.Remove(name)
+	discardVaultScratch(m.spool)
 }
 
 func (m *vaultManifest) add(e vaultManifestEntry) error {

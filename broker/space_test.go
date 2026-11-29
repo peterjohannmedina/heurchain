@@ -579,7 +579,7 @@ func TestSpaceMCPParity(t *testing.T) {
 	tid := f.openTicket(keyOwner, "piko", "mcp handoff", "open-mcp")
 	ctx := context.Background()
 
-	claude := &mcpSession{tenantID: "t1", apiKey: keyClaude}
+	claude := mcpPrincipal{tenantID: "t1", apiKey: keyClaude}
 	raw, err := f.s.invokeMCPTool(ctx, claude, "heurchain_ticket_get", json.RawMessage(fmt.Sprintf(`{"space":"piko","ticket":%q}`, tid)))
 	if err != nil {
 		t.Fatalf("ticket_get over MCP: %v", err)
@@ -637,7 +637,7 @@ func TestSpaceMCPParity(t *testing.T) {
 	}
 
 	// Guided read-only client: reads listed and allowed, writes hidden and refused.
-	viewer := &mcpSession{tenantID: "t1", apiKey: keyViewerMCP, readOnly: true}
+	viewer := mcpPrincipal{tenantID: "t1", apiKey: keyViewerMCP, readOnly: true}
 	list := f.s.dispatchMCP(ctx, viewer, &rpcReq{JSONRPC: "2.0", ID: 1, Method: "tools/list"})
 	listed := map[string]bool{}
 	for _, tool := range list.Result.(map[string]interface{})["tools"].([]map[string]interface{}) {

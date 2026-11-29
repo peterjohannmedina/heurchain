@@ -15,7 +15,7 @@ func TestMCPTextQueryRetrievesStoredMemory(t *testing.T) {
 	f.store(t, "wanted", "verified docking procedure", "codex", []string{"procedure"}, 1)
 	f.store(t, "other-agent", "verified docking procedure", "claude", []string{"procedure"}, 1)
 	f.store(t, "other-tag", "verified docking procedure", "codex", []string{"unrelated"}, 1)
-	session := &mcpSession{apiKey: "test-key", tenantID: "t1"}
+	session := mcpPrincipal{apiKey: "test-key", tenantID: "t1"}
 	data, err := f.s.invokeMCPTool(context.Background(), session, "heurchain_query",
 		json.RawMessage(`{"text":"how to dock","agent_id":"codex","tags":["procedure"],"top_k":1}`))
 	if err != nil {

@@ -19,10 +19,8 @@ import (
 //   - the semantic index, consolidation, heurgraph and pending-key workers do
 //     not start (main.go), so nothing moves the index in the background;
 //   - routes that mutate memory, index or account state return 503;
-//   - both MCP transports are covered: /mcp/sse and /mcp/message are wrapped in
-//     maintenanceFence, and invokeMCPTool additionally refuses any tool that is
-//     not read-only (mcpToolBlockedByMaintenance below), so an in-process
-//     dispatch that never crosses the route cannot write either;
+//   - both MCP transports allow reads and reject decoded mutating tools before
+//     they reach their handlers;
 //   - /health, /ready and read routes keep serving, so the broker stays
 //     observable and retrievable without accepting new writes.
 //
@@ -70,13 +68,7 @@ func (s *Server) maintenanceFence(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// mcpToolBlockedByMaintenance is the second half of the MCP fence. The route
-// middleware stops network requests, but invokeMCPTool dispatches tools through
-// synthetic httptest requests internally, so a tool call that never crosses a
-// fenced route (for example the POST half of /mcp/sse before it was wrapped, or
-// any future in-process caller) would otherwise still write. This gate closes
-// that gap: while the fence is up only read-only tools are callable, and it is
-// evaluated before authentication or scope checks so no tool state is touched.
+// mcpToolBlockedByMaintenance gates all MCP tool invocations, including in-process calls.
 func (s *Server) mcpToolBlockedByMaintenance(tool string) bool {
 	return s.maintenanceMode() && !mcpReadOnlyTool(tool)
 }
