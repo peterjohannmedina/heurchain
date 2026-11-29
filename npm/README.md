@@ -10,8 +10,8 @@
 > broker also carries Common Agent Space: tenant-private spaces with ticket threads, a memory
 > dropbox and an ordered activity feed over HTTP and MCP.
 >
-> One command connects a client, installs the memory skill and, where qualified, turns on
-> automatic recall:
+> One command connects the agent and installs the memory skill. Automatic recall
+> is enabled by default only on qualified builds:
 > `node tools/setup/cli.mjs connect --client claude --tenant <tenant_id> --apply`
 > ([setup guide](https://github.com/peterjohannmedina/heurchain/blob/master/docs/agent-setup.md)).
 > Claude Code 2.1.329 and Codex CLI 0.170.0 on Windows are the qualified recall builds; other
@@ -81,7 +81,7 @@ Requirements: Node 20+ and Docker Engine with Compose 2.20 or later (Podman with
 ```sh
 npx heurchain init        # ./heurchain-server: broker source, Compose stack, docs, and
                           # deploy/.env with a random admin password (mode 0600, not printed)
-npx heurchain up          # docker compose up --build, pull nomic-embed-text, wait for /ready
+npx heurchain up          # prefer the prebuilt broker, prepare the model, wait for /ready
 npx heurchain status      # GET /health
 npx heurchain tenant --name "My team" --email me@example.com   # tenant ID and API key, shown once
 ```
