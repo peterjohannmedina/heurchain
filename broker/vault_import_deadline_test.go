@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -181,5 +183,72 @@ func TestVaultImportPartialReceiptAndAccounting(t *testing.T) {
 				t.Fatalf("usage count=%d err=%v", accounted, err)
 			}
 		})
+	}
+}
+
+func TestVaultImportAccountsForUnconfirmedWritesWithLiveContext(t *testing.T) {
+	s := newRecallFixture(t).s
+	t.Setenv("ADMIN_USER", "admin")
+	t.Setenv("ADMIN_PASS", "fixture-password")
+	store := func(ctx context.Context, tenant string, sv storedVector) (error, error) {
+		if ctx.Err() != nil {
+			t.Fatalf("mock outcome must occur within the restore budget: %v", ctx.Err())
+		}
+		switch sv.ID {
+		case "doc-0":
+			return s.storeWithIndexes(ctx, tenant, sv)
+		case "doc-1":
+			return &memoryWriteUnconfirmed{cause: io.EOF, indexRevision: "fixture-no-reply"}, nil
+		case "doc-2":
+			return errMemoryForgotten, nil
+		default:
+			// Seed a normal record. The fixture supplies the lost-reply
+			// outcome locally, without dropping any actual Redis responses.
+			if err := storeVec(ctx, s.rdb, tenant, sv); err != nil {
+				t.Fatal(err)
+			}
+			field, _, err := readMemoryFields(ctx, s.rdb, tenant, sv.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			revision := "different-fixture-revision"
+			if sv.ID == "doc-3" {
+				revision = field["index_revision"]
+			}
+			outcome := &memoryWriteUnconfirmed{cause: io.ErrUnexpectedEOF, indexRevision: revision}
+			return s.reconcileVaultWrite(ctx, tenant, sv.ID, outcome)
+		}
+	}
+	req := httptest.NewRequest(http.MethodPost, "/admin/vault/import?tenant_id=t1", bytes.NewReader(restoreFixtureArchive(t, 5)))
+	req.SetBasicAuth("admin", "fixture-password")
+	resp := httptest.NewRecorder()
+	s.importVault(resp, req, store)
+	var receipt struct{ Imported, Failed, Skipped, Unconfirmed int }
+	if err := json.Unmarshal(resp.Body.Bytes(), &receipt); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Code != http.StatusOK || receipt.Imported != 2 || receipt.Failed != 1 || receipt.Skipped != 0 || receipt.Unconfirmed != 2 {
+		t.Fatalf("status=%d receipt=%+v", resp.Code, receipt)
+	}
+	var success, accounted int
+	var details string
+	if err := s.db.QueryRow(`SELECT success, details FROM audit_log WHERE action='vault.import'`).Scan(&success, &details); err != nil {
+		t.Fatal(err)
+	}
+	if success != 0 || !strings.Contains(details, "imported=2 skipped=0 failed=1 unconfirmed=2") {
+		t.Fatalf("audit success=%d details=%q", success, details)
+	}
+	if err := s.db.QueryRow(`SELECT SUM(vectors_stored) FROM usage_events WHERE tenant_id='t1' AND event_type='store'`).Scan(&accounted); err != nil || accounted != 2 {
+		t.Fatalf("usage count=%d err=%v", accounted, err)
+	}
+}
+
+func TestVaultWriteBoundaryRecognizesCancellationBeforeDispatch(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := storeMemoryFields(ctx, nil, "t1", storedVector{ID: "doc-1"}, map[string]interface{}{})
+	var uncertain *memoryWriteUnconfirmed
+	if !errors.Is(err, errMemoryWriteNotStarted) || !errors.Is(err, context.Canceled) || errors.As(err, &uncertain) {
+		t.Fatalf("pre-dispatch outcome: %v", err)
 	}
 }

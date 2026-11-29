@@ -18,7 +18,7 @@ import (
 // While it is on:
 //   - the semantic index, consolidation, heurgraph and pending-key workers do
 //     not start (main.go), so nothing moves the index in the background;
-//   - routes that mutate memory, index or account state return 503;
+//   - fenced REST mutations return 503 and admin tenant and index tools remain available;
 //   - both MCP transports allow reads and reject decoded mutating tools before
 //     they reach their handlers;
 //   - /health, /ready and read routes keep serving, so the broker stays

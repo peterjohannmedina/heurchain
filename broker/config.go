@@ -52,9 +52,10 @@ type Config struct {
 	} `yaml:"rate_limit"`
 
 	// MaintenanceMode is the operator write fence for an index/maintenance
-	// window. When true the background workers do not start and routes that
-	// mutate memory, index or account state return 503, while /health, /ready
-	// and read routes keep serving. It is read once at boot.
+	// window. Background workers stay stopped, fenced REST mutations return
+	// 503 and MCP mutations return tool errors. Reads and operator endpoints,
+	// including tenant administration and manual index drain, stay available.
+	// It is read once at boot.
 	MaintenanceMode bool `yaml:"maintenance_mode"`
 
 	Embed struct {

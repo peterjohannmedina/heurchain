@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -244,8 +245,8 @@ func (s *Server) handleVaultExport(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// Each operation gets a private directory on disk. Compose points the parent
-// at the broker's writable data volume, including for existing installations.
+// Compose supplies the writable parent on its data volume. On Unix, unlink
+// the scratch entry immediately so an abrupt stop cannot strand its contents.
 func createVaultScratch(pattern string) (*os.File, error) {
 	dir, err := os.MkdirTemp(os.Getenv("HEURCHAIN_VAULT_SCRATCH_DIR"), "heurchain-vault-*")
 	if err != nil {
@@ -253,15 +254,37 @@ func createVaultScratch(pattern string) (*os.File, error) {
 	}
 	file, err := os.CreateTemp(dir, pattern)
 	if err != nil {
-		_ = os.Remove(dir)
+		removeVaultScratchPath(dir)
+		return nil, err
 	}
-	return file, err
+	if runtime.GOOS != "windows" {
+		if err := os.Remove(file.Name()); err != nil {
+			_ = file.Close()
+			removeVaultScratchPath(file.Name())
+			removeVaultScratchPath(dir)
+			return nil, fmt.Errorf("unlink vault scratch: %w", err)
+		}
+		removeVaultScratchPath(dir)
+	}
+	return file, nil
+}
+
+func removeVaultScratchPath(path string) {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("vault scratch removal failed path=%q: %v", path, err)
+	}
 }
 
 func discardVaultScratch(file *os.File) {
-	_ = file.Close()
-	_ = os.Remove(file.Name())
-	_ = os.Remove(filepath.Dir(file.Name()))
+	if err := file.Close(); err != nil {
+		log.Printf("vault scratch close failed: %v", err)
+	}
+	// Unix removes the directory during creation. Avoid revisiting its name
+	// after use, since another process could have created a new directory there.
+	if runtime.GOOS == "windows" {
+		removeVaultScratchPath(file.Name())
+		removeVaultScratchPath(filepath.Dir(file.Name()))
+	}
 }
 
 func (s *Server) streamVaultZIP(ctx context.Context, out io.Writer, tenantID string, manifest *vaultManifest) error {
@@ -1032,6 +1055,42 @@ func (s *Server) finishVaultRehydrate(w http.ResponseWriter, r *http.Request, te
 }
 
 func (s *Server) handleVaultImport(w http.ResponseWriter, r *http.Request) {
+	s.importVault(w, r, s.restoreVaultRecord)
+}
+
+// Resolve a lost reply only when the exact submitted revision is still
+// visible. A missing or different record cannot disprove an earlier commit.
+func (s *Server) restoreVaultRecord(ctx context.Context, tenantID string, sv storedVector) (error, error) {
+	storeErr, indexErr := s.storeWithIndexes(ctx, tenantID, sv)
+	if storeErr == nil {
+		return nil, indexErr
+	}
+	return s.reconcileVaultWrite(ctx, tenantID, sv.ID, storeErr)
+}
+
+func (s *Server) reconcileVaultWrite(ctx context.Context, tenantID, id string, storeErr error) (error, error) {
+	var uncertain *memoryWriteUnconfirmed
+	if !errors.As(storeErr, &uncertain) || ctx.Err() != nil {
+		return storeErr, nil
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer cancel()
+	unlock, err := lockMemoryTenantContext(checkCtx, tenantID)
+	if err != nil {
+		return storeErr, nil
+	}
+	defer unlock()
+	fields, status, err := readMemoryFields(checkCtx, s.rdb, tenantID, id)
+	if err != nil || fields["index_revision"] != uncertain.indexRevision {
+		return storeErr, nil
+	}
+	if status == "active" {
+		return nil, reindexActiveDoc(checkCtx, s.rdb, tenantID, id)
+	}
+	return nil, nil
+}
+
+func (s *Server) importVault(w http.ResponseWriter, r *http.Request, store func(context.Context, string, storedVector) (error, error)) {
 	if handleCORSPreflight(w, r) {
 		return
 	}
@@ -1293,17 +1352,16 @@ func (s *Server) handleVaultImport(w http.ResponseWriter, r *http.Request) {
 		if ctx.Err() != nil {
 			break
 		}
-		storeErr, indexErr := s.storeWithIndexes(ctx, tenantID, sv)
-		if err := storeErr; err != nil {
-			log.Printf("vault import storeVec error tenant=%s id=%s: %v", tenantID, rec.ID, err)
-			if ctx.Err() != nil {
-				// A canceled write may have reached Redis if it acquired the tenant lock.
-				if !errors.Is(err, errMemoryWriteNotStarted) {
-					unconfirmed++
-				}
-				break
+		storeErr, indexErr := store(ctx, tenantID, sv)
+		if storeErr != nil {
+			log.Printf("vault import storeVec error tenant=%s id=%s: %v", tenantID, rec.ID, storeErr)
+			var uncertain *memoryWriteUnconfirmed
+			switch {
+			case errors.As(storeErr, &uncertain):
+				unconfirmed++
+			case !errors.Is(storeErr, errMemoryWriteNotStarted):
+				failed++
 			}
-			failed++
 			continue
 		}
 		if indexErr != nil {
@@ -1337,7 +1395,7 @@ func (s *Server) handleVaultImport(w http.ResponseWriter, r *http.Request) {
 	// Persist the partial outcome even when the request context is gone.
 	accountCtx, cancelAccounting := context.WithTimeout(context.WithoutCancel(r.Context()), reserve/2)
 	defer cancelAccounting()
-	s.auditAction(r.WithContext(accountCtx), tenantID, "admin", "vault.import", "", workErr == nil && failed == 0, details)
+	s.auditAction(r.WithContext(accountCtx), tenantID, "admin", "vault.import", "", workErr == nil && failed == 0 && unconfirmed == 0, details)
 	if imported > 0 {
 		if _, err := s.db.ExecContext(accountCtx,
 			`INSERT INTO usage_events (tenant_id, event_type, vectors_stored) VALUES (?, 'store', ?)`,

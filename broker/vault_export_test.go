@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -358,19 +359,30 @@ func TestVaultScratchIsPrivateAndCleanedUp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer discardVaultScratch(f)
 	dir := filepath.Dir(f.Name())
+	t.Cleanup(func() {
+		if _, err := f.Stat(); err == nil {
+			discardVaultScratch(f)
+		}
+	})
 	if filepath.Dir(dir) != parent {
 		t.Fatalf("scratch directory %q is outside %q", dir, parent)
 	}
-	for path, mode := range map[string]os.FileMode{f.Name(): 0o600, dir: 0o700} {
-		info, err := os.Stat(path)
-		if err != nil {
-			t.Fatal(err)
+	if runtime.GOOS != "windows" {
+		info, err := f.Stat()
+		if err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("private open file: %v %v", info, err)
 		}
-		if info.Mode().Perm() != mode {
-			t.Fatalf("mode %o, want %o", info.Mode().Perm(), mode)
+		if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("named scratch remained while open: %v", err)
 		}
+	}
+	if _, err := f.WriteString("synthetic archive"); err != nil {
+		t.Fatal(err)
+	}
+	data := make([]byte, len("synthetic archive"))
+	if _, err := f.ReadAt(data, 0); err != nil || string(data) != "synthetic archive" {
+		t.Fatalf("scratch read after unlink: %q %v", data, err)
 	}
 	discardVaultScratch(f)
 	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {

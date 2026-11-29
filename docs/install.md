@@ -207,7 +207,8 @@ space REST routes return `503` with `Retry-After`. MCP initialization and read t
 available, and calls to mutating tools return an MCP tool error. `/health`, `/ready` and the
 REST checkpoint resume route keep serving. `GET /ready` reports `maintenance_mode: true`.
 
-The admin index endpoints remain available and curl prompts for the password.
+Authenticated admins can still create tenants, revoke keys, inspect the index outbox
+and drain it. The following curl commands prompt for the admin password.
 
 ```sh
 curl -fsS --user "$ADMIN_USER" http://127.0.0.1:8080/admin/index/outbox
@@ -290,8 +291,8 @@ migrations in place: v12 is reserved, v13 adds the Agent Space tables and
 `api_keys.role`, and v14 adds per-actor ticket preferences. Existing archives, sessions,
 memories and API keys continue to work.
 
-1. Stop the broker (or put it in maintenance mode) and back up Redis, SQLite and Qdrant
-   as described under [Backups](#backups).
+1. Stop the broker or quiesce all writers, including operator activity, before taking a
+   coordinated Redis, SQLite and Qdrant backup. See [Backups](#backups).
 2. Replace the broker binary or image and start it. The migration log names each version
    as it applies.
 3. Check `GET /health` reports `0.6.9-oss.1` and `GET /ready` is ready.
@@ -311,11 +312,13 @@ Compose uses private on-disk scratch space on the broker data volume for exports
 restores. Keep enough free space for the compressed upload (up to 1 GiB per restore)
 and concurrent operations. Native installs can set `HEURCHAIN_VAULT_SCRATCH_DIR` to an
 existing writable directory with capacity for those operations. By default native installs
-use the operating system's temporary directory.
+use the operating system's temporary directory. Linux and macOS unlink the open
+scratch file immediately. On Windows, scratch files are removed when the request ends.
 
 An interrupted restore reports confirmed imported, skipped and failed counts, plus the
 interruption reason. If a Redis write lost its acknowledgement, the receipt also reports
-an `unconfirmed` count. The audit log records the outcome even after client disconnect.
+an `unconfirmed` count whenever the exact submitted revision cannot be confirmed. The
+audit log records the outcome even after client disconnect.
 
 If you must roll back, restore the pre-upgrade Redis/SQLite backup rather than running an
 older binary against a migrated database. The new tables are additive, but older binaries

@@ -59,6 +59,19 @@ type memoryWriteReceipt struct {
 	Changed  bool  `json:"changed"`
 }
 
+// memoryWriteUnconfirmed carries the unique revision marker sent with a
+// write whose acknowledgement could not be decoded. A script/runtime error
+// may also follow a Redis mutation, so only an explicit rejection is final.
+type memoryWriteUnconfirmed struct {
+	cause         error
+	indexRevision string
+}
+
+func (e *memoryWriteUnconfirmed) Error() string {
+	return "memory write acknowledgement unconfirmed: " + e.cause.Error()
+}
+func (e *memoryWriteUnconfirmed) Unwrap() error { return e.cause }
+
 // storeMemoryFields atomically checks the revision, retains the previous
 // content, and replaces the current record. Every ordinary store/import uses
 // this boundary, including clients that predate the lifecycle tools.
@@ -68,7 +81,8 @@ func storeMemoryFields(ctx context.Context, rdb *redis.Client, tenant string, sv
 	fields["agent_id"] = sv.AgentID
 	fields["text"] = sv.Text
 	fields["record_kind"] = sv.RecordKind
-	fields["index_revision"] = uuid.NewString()
+	indexRevision := uuid.NewString()
+	fields["index_revision"] = indexRevision
 	tags, _ := json.Marshal(sv.Tags)
 	fields["tags"] = string(tags)
 	expected := int64(-1) // legacy stores retain upsert semantics, with revisions
@@ -125,9 +139,15 @@ redis.call('HSET', KEYS[1], unpack(data))
 redis.call('SADD', KEYS[3], ARGV[1])
 redis.call('ZADD', KEYS[6], ARGV[5], ARGV[6])
 return {revision + 1, 1}`
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%w: %w", errMemoryWriteNotStarted, err)
+	}
 	result, err := redis.NewScript(script).Run(ctx, rdb, []string{vecKey(tenant, sv.ID), memoryVaultKey(tenant, sv.ID), vecSetKey(tenant), memoryVersionsKey(tenant, sv.ID), memoryTombstoneKey(tenant, sv.ID), semanticPendingKey}, args...).Int64Slice()
 	if err != nil {
-		return fmt.Errorf("store memory revision: %w", err)
+		return &memoryWriteUnconfirmed{cause: err, indexRevision: indexRevision}
+	}
+	if len(result) != 2 {
+		return &memoryWriteUnconfirmed{cause: fmt.Errorf("unexpected write receipt length %d", len(result)), indexRevision: indexRevision}
 	}
 	if result[0] == -2 {
 		return errMemoryForgotten
@@ -137,6 +157,9 @@ return {revision + 1, 1}`
 	}
 	if result[0] == -3 {
 		return errCheckpointImmutable
+	}
+	if result[0] <= 0 || (result[1] != 0 && result[1] != 1) {
+		return &memoryWriteUnconfirmed{cause: errors.New("unexpected write receipt"), indexRevision: indexRevision}
 	}
 	if sv.Receipt != nil {
 		sv.Receipt.Revision, sv.Receipt.Changed = result[0], result[1] == 1

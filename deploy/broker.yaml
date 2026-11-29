@@ -53,6 +53,8 @@ consolidation:
   # demote_max_per_sweep: 1000
   # demote_min_working_set: 100
 
-# Operator write fence for an index/Qdrant window. While true, background
-# workers do not start and mutating routes/MCP tools return 503. Omitted = off.
+# Operator write fence for an index/Qdrant window. Background workers stay
+# stopped. Fenced REST mutations return 503 and MCP mutations return tool errors.
+# Reads, admin tenant and key management, and manual index drain stay available.
+# Omitted = off.
 # maintenance_mode: false
