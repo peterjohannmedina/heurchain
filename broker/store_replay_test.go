@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"reflect"
 	"testing"
 )
 
@@ -131,5 +133,70 @@ func TestUnchangedRetryAfter202RepairsSemanticIndex(t *testing.T) {
 	}
 	if e := replaySideEffects(t, f, ""); e.usage != 1 || e.audit != 1 {
 		t.Fatalf("202 retry duplicated side effects: %+v", e)
+	}
+}
+
+func TestIdenticalReplayRepairsMissingMembershipWithoutChangingCappedHistory(t *testing.T) {
+	f := newRecallFixture(t)
+	ctx := context.Background()
+	const tenant, id, session = "t1", "fragment-history", "s1"
+	replaySession(t, f, session)
+	var content string
+	for n := 0; n <= memoryRevisionRetention; n++ {
+		content = fmt.Sprintf("Fixture revision %03d", n)
+		if changed, _ := replayStore(t, f, id, content, session, http.StatusOK); !changed {
+			t.Fatalf("store %d did not report a content change", n)
+		}
+	}
+	replayStore(t, f, "fragment-later", "A later session entry", session, http.StatusOK)
+
+	key, versions := vecKey(tenant, id), memoryVersionsKey(tenant, id)
+	before := f.s.rdb.HGetAll(ctx, key).Val()
+	history := f.s.rdb.LRange(ctx, versions, 0, -1).Val()
+	effects := replaySideEffects(t, f, session)
+	wantRevision := fmt.Sprint(memoryRevisionRetention + 1)
+	if len(history) != memoryRevisionRetention || before["revision"] != wantRevision ||
+		before["index_revision"] == "" || before["completed_index_revision"] != before["index_revision"] ||
+		effects.usage != memoryRevisionRetention+2 || effects.audit != memoryRevisionRetention+2 {
+		t.Fatalf("unexpected fixture revision, history or accounting: revision=%s history=%d effects=%+v",
+			before["revision"], len(history), effects)
+	}
+	if n, err := f.s.rdb.SRem(ctx, vecSetKey(tenant), id).Result(); err != nil || n != 1 {
+		t.Fatalf("remove fixture membership: removed=%d err=%v", n, err)
+	}
+	f.fail.Store(true) // The in-process Qdrant fixture leaves durable work queued.
+	changed, indexed := replayStore(t, f, id, content, session, http.StatusAccepted)
+	if changed || indexed {
+		t.Fatalf("repair: changed=%v indexed=%v", changed, indexed)
+	}
+	if member := f.s.rdb.SIsMember(ctx, vecSetKey(tenant), id).Val(); !member {
+		t.Fatal("replay did not repair membership")
+	}
+	if err := f.s.rdb.ZScore(ctx, semanticPendingKey, semanticMember(tenant, id)).Err(); err != nil {
+		t.Fatal("repair did not enqueue projection:", err)
+	}
+	after := f.s.rdb.HGetAll(ctx, key).Val()
+	for _, field := range []string{"revision", "updated_at", "index_revision", "completed_index_revision"} {
+		if after[field] != before[field] {
+			t.Errorf("repair changed %s from %q to %q", field, before[field], after[field])
+		}
+	}
+	if proof := after["completed_replay_revision"]; proof == "" || proof == before["index_revision"] {
+		t.Errorf("repair lacks its own completion marker: %q", proof)
+	}
+	if got := f.s.rdb.LRange(ctx, versions, 0, -1).Val(); !reflect.DeepEqual(got, history) {
+		t.Fatal("retained history changed")
+	}
+
+	f.fail.Store(false)
+	if changed, indexed := replayStore(t, f, id, content, session, http.StatusOK); changed || !indexed {
+		t.Fatalf("projection retry: changed=%v indexed=%v", changed, indexed)
+	}
+	if got := replaySideEffects(t, f, session); !reflect.DeepEqual(got, effects) {
+		t.Fatalf("repair changed side effects: before %+v after %+v", effects, got)
+	}
+	var vectors int
+	if err := f.s.db.QueryRow(`SELECT SUM(vectors_stored) FROM usage_events WHERE tenant_id='t1' AND event_type='store'`).Scan(&vectors); err != nil || vectors != memoryRevisionRetention+2 {
+		t.Fatalf("charged vectors=%d err=%v", vectors, err)
 	}
 }

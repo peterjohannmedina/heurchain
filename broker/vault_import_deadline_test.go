@@ -216,7 +216,7 @@ func TestVaultImportAccountsForUnconfirmedWritesWithLiveContext(t *testing.T) {
 				revision = field["index_revision"]
 			}
 			outcome := &memoryWriteUnconfirmed{cause: io.ErrUnexpectedEOF, indexRevision: revision}
-			return s.reconcileVaultWrite(ctx, tenant, sv.ID, outcome)
+			return s.reconcileVaultWrite(ctx, tenant, sv, outcome)
 		}
 	}
 	req := httptest.NewRequest(http.MethodPost, "/admin/vault/import?tenant_id=t1", bytes.NewReader(restoreFixtureArchive(t, 5)))
@@ -322,7 +322,7 @@ func TestVaultImportReconcilesOnlyCompletedExactWrites(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				return s.reconcileVaultWrite(ctx, tenant, sv.ID, &memoryWriteUnconfirmed{cause: io.EOF, indexRevision: op})
+				return s.reconcileVaultWrite(ctx, tenant, sv, &memoryWriteUnconfirmed{cause: io.EOF, indexRevision: op})
 			})
 
 			imported, unconfirmed := 0, 1
@@ -347,6 +347,78 @@ func TestVaultImportReconcilesOnlyCompletedExactWrites(t *testing.T) {
 			}
 			if err := s.db.QueryRow(`SELECT COALESCE(SUM(vectors_stored), 0) FROM usage_events WHERE tenant_id='t1' AND event_type='store'`).Scan(&accounted); err != nil || accounted != imported {
 				t.Fatalf("usage count=%d err=%v", accounted, err)
+			}
+		})
+	}
+}
+
+func TestVaultImportRepairDoesNotConfirmEarlierUncertainWrite(t *testing.T) {
+	t.Setenv("ADMIN_USER", "admin")
+	t.Setenv("ADMIN_PASS", "fixture-password")
+	ctx := context.Background()
+	for _, mockedReplyLoss := range []bool{false, true} {
+		t.Run(fmt.Sprintf("lost reply=%t", mockedReplyLoss), func(t *testing.T) {
+			s := newRecallFixture(t).s
+			const tenant, id = "t1", "doc-0"
+			key := vecKey(tenant, id)
+			archive := restoreFixtureArchive(t, 1)
+			newRequest := func() *http.Request {
+				req := httptest.NewRequest(http.MethodPost, "/admin/vault/import?tenant_id="+tenant, bytes.NewReader(archive))
+				req.SetBasicAuth("admin", "fixture-password")
+				return req
+			}
+			// Seed the original record without publishing a confirmed import.
+			var original string
+			s.importVault(httptest.NewRecorder(), newRequest(), func(ctx context.Context, tenant string, sv storedVector) (error, error) {
+				if err := storeVec(ctx, s.rdb, tenant, sv); err != nil {
+					t.Fatal(err)
+				}
+				original = s.rdb.HGet(ctx, key, "index_revision").Val()
+				if err := s.rdb.HDel(ctx, key, "completed_index_revision").Err(); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.rdb.SRem(ctx, vecSetKey(tenant), id).Err(); err != nil {
+					t.Fatal(err)
+				}
+				return &memoryWriteUnconfirmed{cause: io.EOF, indexRevision: original}, nil
+			})
+
+			resp := httptest.NewRecorder()
+			s.importVault(resp, newRequest(), func(ctx context.Context, tenant string, sv storedVector) (error, error) {
+				storeErr, indexErr := s.storeWithIndexes(ctx, tenant, sv)
+				if storeErr != nil || indexErr != nil || sv.Receipt.Changed {
+					t.Fatalf("repair result %+v store=%v index=%v", sv.Receipt, storeErr, indexErr)
+				}
+				repair := s.rdb.HGet(ctx, key, "completed_replay_revision").Val()
+				if original == "" || repair == "" || repair == original {
+					t.Fatalf("original=%q repair=%q", original, repair)
+				}
+				prior := &memoryWriteUnconfirmed{cause: io.EOF, indexRevision: original}
+				if err, _ := s.reconcileVaultWrite(ctx, tenant, sv, prior); !errors.Is(err, prior) {
+					t.Fatalf("repair confirmed the earlier write: %v", err)
+				}
+				if mockedReplyLoss {
+					return s.reconcileVaultWrite(ctx, tenant, sv, &memoryWriteUnconfirmed{cause: io.EOF, indexRevision: repair})
+				}
+				return nil, nil
+			})
+			var receipt struct{ Imported, Failed, Skipped, Unconfirmed int }
+			if err := json.Unmarshal(resp.Body.Bytes(), &receipt); err != nil || resp.Code != http.StatusOK ||
+				receipt.Imported != 0 || receipt.Failed != 0 || receipt.Skipped != 1 || receipt.Unconfirmed != 0 {
+				t.Fatalf("status=%d receipt=%+v err=%v", resp.Code, receipt, err)
+			}
+			if n := s.rdb.SIsMember(ctx, vecSetKey(tenant), id).Val(); !n {
+				t.Fatal("repair left the record outside the active set")
+			}
+			if revision := s.rdb.HGet(ctx, key, "revision").Val(); revision != "1" {
+				t.Fatalf("repair created revision %s", revision)
+			}
+			var imports, successful, charged int
+			if err := s.db.QueryRow(`SELECT COUNT(*), SUM(success) FROM audit_log WHERE action='vault.import'`).Scan(&imports, &successful); err != nil || imports != 2 || successful != 1 {
+				t.Fatalf("audit attempts=%d successful=%d err=%v", imports, successful, err)
+			}
+			if err := s.db.QueryRow(`SELECT COUNT(*) FROM usage_events WHERE event_type='store'`).Scan(&charged); err != nil || charged != 0 {
+				t.Fatalf("restore repair added usage: count=%d err=%v", charged, err)
 			}
 		})
 	}

@@ -1065,10 +1065,10 @@ func (s *Server) restoreVaultRecord(ctx context.Context, tenantID string, sv sto
 	if storeErr == nil {
 		return nil, indexErr
 	}
-	return s.reconcileVaultWrite(ctx, tenantID, sv.ID, storeErr)
+	return s.reconcileVaultWrite(ctx, tenantID, sv, storeErr)
 }
 
-func (s *Server) reconcileVaultWrite(ctx context.Context, tenantID, id string, storeErr error) (error, error) {
+func (s *Server) reconcileVaultWrite(ctx context.Context, tenantID string, sv storedVector, storeErr error) (error, error) {
 	var uncertain *memoryWriteUnconfirmed
 	if !errors.As(storeErr, &uncertain) || ctx.Err() != nil {
 		return storeErr, nil
@@ -1080,18 +1080,25 @@ func (s *Server) reconcileVaultWrite(ctx context.Context, tenantID, id string, s
 		return storeErr, nil
 	}
 	defer unlock()
+	id := sv.ID
 	status, err := completedMemoryWrite.Run(checkCtx, s.rdb, []string{
 		vecKey(tenantID, id), memoryVaultKey(tenantID, id), vecSetKey(tenantID), memoryTombstoneKey(tenantID, id),
 	}, id, uncertain.indexRevision).Text()
-	if err == nil {
-		switch status {
-		case "active":
-			return nil, reindexActiveDoc(checkCtx, s.rdb, tenantID, id)
-		case "archived":
-			return nil, nil
-		}
+	if err != nil {
+		return storeErr, nil
 	}
-	return storeErr, nil
+	switch status {
+	case "active-write", "archived-write":
+		sv.Receipt.Changed = true
+	case "active-replay", "archived-replay":
+		sv.Receipt.Changed = false
+	default:
+		return storeErr, nil
+	}
+	if strings.HasPrefix(status, "active-") {
+		return nil, reindexActiveDoc(checkCtx, s.rdb, tenantID, id)
+	}
+	return nil, nil
 }
 
 func (s *Server) importVault(w http.ResponseWriter, r *http.Request, store func(context.Context, string, storedVector) (error, error)) {
@@ -1329,6 +1336,7 @@ func (s *Server) importVault(w http.ResponseWriter, r *http.Request, store func(
 		})
 
 		sv := storedVector{
+			Receipt: &memoryWriteReceipt{},
 			ID:      rec.ID,
 			AgentID: agentID,
 			Tags:    rec.Tags,
@@ -1372,7 +1380,11 @@ func (s *Server) importVault(w http.ResponseWriter, r *http.Request, store func(
 			log.Printf("vault import indexing incomplete tenant=%s id=%s: %v", tenantID, rec.ID, indexErr)
 		}
 
-		imported++
+		if sv.Receipt.Changed {
+			imported++
+		} else {
+			skipped++
+		}
 	}
 
 	workErr := ctx.Err()

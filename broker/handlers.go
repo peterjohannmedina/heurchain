@@ -341,9 +341,8 @@ func (s *Server) handleStore(w http.ResponseWriter, r *http.Request) {
 
 	}
 
-	// An unchanged replay of an ordinary store was already recorded when the
-	// content was first written; recording it again would bill and audit one
-	// stored memory several times (retry-idempotency audit).
+	// Account for content changes only. An unchanged replay can repair
+	// membership and indexing without billing or auditing another store.
 	if sv.Receipt.Changed {
 		if _, err := s.db.ExecContext(ctx,
 			`INSERT INTO usage_events (tenant_id, event_type, vectors_stored, agent_id) VALUES (?, 'store', 1, ?)`,

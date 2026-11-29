@@ -94,12 +94,11 @@ func storeMemoryFields(ctx context.Context, rdb *redis.Client, tenant string, sv
 		args = append(args, k, v)
 	}
 	const script = `
-local function completeWrite(indexRevision)
+local function completeOperation(marker, operation)
   redis.call('SADD', KEYS[3], ARGV[1])
   redis.call('ZADD', KEYS[6], ARGV[5], ARGV[6])
-  -- A Lua runtime error does not roll back prior calls. Stamp completion
-  -- last so the hash alone cannot serve as proof of a successful write.
-  redis.call('HSET', KEYS[1], 'completed_index_revision', indexRevision)
+  -- Lua runtime errors do not roll back prior calls. Stamp completion last.
+  redis.call('HSET', KEYS[1], marker, operation)
 end
 if redis.call('EXISTS', KEYS[5]) == 1 then return {-2, 0} end
 local old = redis.call('HGETALL', KEYS[1])
@@ -114,7 +113,7 @@ local active = redis.call('EXISTS', KEYS[1]) == 1
 -- A retry of this exact operation can finish a partially applied write
 -- without changing its revision or saving a second history entry.
 if active and previous.index_revision == incoming.index_revision then
-  completeWrite(incoming.index_revision)
+  completeOperation('completed_index_revision', incoming.index_revision)
   return {revision, 1}
 end
 if tonumber(ARGV[2]) >= 0 and tonumber(ARGV[2]) ~= revision then return {-1, revision} end
@@ -123,8 +122,10 @@ local same = #old > 0
 for _, k in ipairs({'text','agent_id','tags','metadata','namespace','embedding_model','embedding'}) do
   if (previous[k] or '') ~= (incoming[k] or '') then same = false end
 end
-if same and active and redis.call('SISMEMBER', KEYS[3], ARGV[1]) == 1 then
-  redis.call('ZADD', KEYS[6], ARGV[5], ARGV[6])
+if same and active then
+  -- Repair membership and queue projection without replacing the content or
+  -- certifying an earlier write whose completion was unknown.
+  completeOperation('completed_replay_revision', incoming.index_revision)
   return {revision, 0}
 end
 if #old > 0 then
@@ -150,7 +151,7 @@ local data = {}
 for k, v in pairs(incoming) do table.insert(data, k); table.insert(data, v) end
 redis.call('DEL', KEYS[1], KEYS[2])
 redis.call('HSET', KEYS[1], unpack(data))
-completeWrite(incoming.index_revision)
+completeOperation('completed_index_revision', incoming.index_revision)
 return {revision + 1, 1}`
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("%w: %w", errMemoryWriteNotStarted, err)
@@ -198,7 +199,10 @@ else
 end
 if redis.call('HGET', key, 'index_revision') == ARGV[2] and
    redis.call('HGET', key, 'completed_index_revision') == ARGV[2] then
-  return status
+  return status .. '-write'
+end
+if redis.call('HGET', key, 'completed_replay_revision') == ARGV[2] then
+  return status .. '-replay'
 end
 return 'unconfirmed'
 `)
