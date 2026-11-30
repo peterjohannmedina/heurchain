@@ -312,7 +312,7 @@ func searchVecs(ctx context.Context, rdb *redis.Client, tenantID, agentID string
 			Tags:           vecTags,
 			Metadata:       meta,
 			Text:           data["text"],
-			CreatedAt:      data["created_at"],
+			CreatedAt:      displayCreatedAt(data["created_at"]),
 			CreatedAtState: data["created_at_state"],
 		})
 	}

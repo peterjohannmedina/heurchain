@@ -172,7 +172,7 @@ func buildManifest(ctx context.Context, rdb *redis.Client, tenantID string) (map
 			ID:             id,
 			AgentID:        data["agent_id"],
 			Tags:           tags,
-			CreatedAt:      data["created_at"],
+			CreatedAt:      displayCreatedAt(data["created_at"]),
 			CreatedAtState: data["created_at_state"],
 		})
 	}

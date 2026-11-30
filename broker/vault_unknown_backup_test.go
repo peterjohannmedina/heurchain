@@ -588,3 +588,128 @@ func TestVaultEmptyArchiveRestoresAsNoOp(t *testing.T) {
 		t.Fatalf("empty archive status=%d response=%v", status, resp)
 	}
 }
+
+func TestDisplayCreatedAtNormalizesUnixSeconds(t *testing.T) {
+	if got := displayCreatedAt("1704067200"); got != "2024-01-01T00:00:00Z" {
+		t.Fatalf("legacy seconds displayed as %q", got)
+	}
+	if got := displayCreatedAt(""); got != "" {
+		t.Fatalf("unknown time displayed as %q", got)
+	}
+}
+
+// A legacy manifest can be large because it lists every record. Header
+// inspection must not decode the rows or a valid old backup fails the 1 MiB
+// manifest read.
+func TestVaultLegacyLargeManifestHeaderRestores(t *testing.T) {
+	f := newRecallFixture(t)
+	ctx := context.Background()
+	const tenant, id = "t1", "legacy-large-manifest"
+	rows := make([]string, 0, 50000)
+	for i := 0; i < 50000; i++ {
+		rows = append(rows, `{"id":"filler","file":"filler.md"}`)
+	}
+	manifest := `{"format":"heurchain-vault-export","format_version":2,"count":1,"records":[` +
+		strings.Join(rows, ",") + `]}`
+	if len(manifest) < 1<<20 {
+		t.Fatalf("manifest is only %d bytes; it does not exercise the read cap", len(manifest))
+	}
+	doc := unknownTestDoc(vaultMarkdownDoc{ID: id, CreatedAt: "", CreatedAtState: "", Text: "legacy large manifest"})
+	status, resp := importArchiveRaw(t, f.s, tenant, map[string]string{
+		"legacy.md": doc, "manifest.json": manifest,
+	})
+	if status != http.StatusOK || resp["stored"] != float64(1) || resp["failed"] != float64(0) {
+		t.Fatalf("large legacy manifest status=%d response=%v", status, resp)
+	}
+	fields := f.s.rdb.HGetAll(ctx, vecKey(tenant, id)).Val()
+	if fields["created_at"] != "" || fields["created_at_state"] != "unknown" {
+		t.Fatalf("large legacy record = %+v", fields)
+	}
+}
+
+// Version-1 archives can contain textless entries whose vector was not
+// exported. Restore the readable records and skip the unrecoverable one.
+func TestVaultLegacyMixedTextlessEntriesAreSkipped(t *testing.T) {
+	f := newRecallFixture(t)
+	ctx := context.Background()
+	entries := map[string]string{
+		"text.md": unknownTestDoc(vaultMarkdownDoc{
+			ID: "legacy-text", CreatedAt: "2024-01-01T00:00:00Z", Text: "readable legacy body",
+		}),
+		"vector-only.md": unknownTestDoc(vaultMarkdownDoc{
+			ID: "legacy-vector-only", CreatedAt: "2024-01-01T00:00:00Z",
+		}),
+	}
+	status, resp := importArchiveRaw(t, f.s, "t1", entries)
+	if status != http.StatusOK || resp["stored"] != float64(1) || resp["imported"] != float64(1) ||
+		resp["skipped"] != float64(1) || resp["failed"] != float64(0) {
+		t.Fatalf("mixed legacy status=%d response=%v", status, resp)
+	}
+	if n := f.s.rdb.Exists(ctx, vecKey("t1", "legacy-vector-only")).Val(); n != 0 {
+		t.Fatalf("textless legacy entry was stored: exists=%d", n)
+	}
+	if got := f.s.rdb.HGet(ctx, vecKey("t1", "legacy-text"), "text").Val(); got != "readable legacy body" {
+		t.Fatalf("readable legacy body = %q", got)
+	}
+}
+
+// Strict input must be enforced during preflight, before any record is stored.
+func TestVaultStrictInputPreflightWritesNothing(t *testing.T) {
+	f := newRecallFixture(t)
+	f.s.config.Embed.StrictInput = true
+	status, resp := importArchiveRaw(t, f.s, "t1", map[string]string{
+		"large.md": unknownTestDoc(vaultMarkdownDoc{
+			ID: "too-large", CreatedAt: "2024-01-01T00:00:00Z",
+			Text: strings.Repeat("x", maxEmbedTextBytes+1),
+		}),
+	})
+	if status != http.StatusBadRequest || resp["stored"] != float64(0) || resp["failed"] != float64(1) {
+		t.Fatalf("strict input status=%d response=%v", status, resp)
+	}
+	if n := f.s.rdb.SCard(context.Background(), vecSetKey("t1")).Val(); n != 0 {
+		t.Fatalf("strict input wrote %d records", n)
+	}
+}
+
+func TestDisplayCreatedAtPreservesFractionalSeconds(t *testing.T) {
+	if got := displayCreatedAt("2024-01-01T00:00:00.5Z"); got != "2024-01-01T00:00:00.5Z" {
+		t.Fatalf("fractional timestamp displayed as %q", got)
+	}
+}
+
+// A reserialized manifest may put records before the header fields. The header
+// must still be read, and the state marker must still be enforced.
+func TestVaultReorderedNewManifestStillRejectsAmbiguousTime(t *testing.T) {
+	f := newRecallFixture(t)
+	manifest := `{"records":[{"id":"filler","file":"filler.md"}],"unknown_created_at":0,"count":2,"format":"heurchain-vault-export"}`
+	status, resp := importArchiveRaw(t, f.s, "t1", map[string]string{
+		"ambiguous.md":  unknownTestDoc(vaultMarkdownDoc{ID: "ambiguous", CreatedAt: "", CreatedAtState: "", Text: "ambiguous"}),
+		"manifest.json": manifest,
+	})
+	if status != http.StatusBadRequest || resp["stored"] != float64(0) {
+		t.Fatalf("reordered manifest status=%d response=%v", status, resp)
+	}
+}
+
+// An active record with an oversized body and a stored vector is skipped or
+// reindexed by import; it must not be blocked by the strict embedding limit.
+func TestVaultStrictInputAllowsAlreadyActiveRecord(t *testing.T) {
+	f := newRecallFixture(t)
+	f.s.config.Embed.StrictInput = true
+	const id = "oversized-active"
+	body := strings.Repeat("x", maxEmbedTextBytes+1)
+	if err := storeVec(context.Background(), f.s.rdb, "t1", storedVector{
+		ID: id, Text: body, Embedding: []float32{1, 0},
+		Metadata: json.RawMessage(`{}`), CreatedAt: "2024-01-01T00:00:00Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	status, resp := importArchiveRaw(t, f.s, "t1", map[string]string{
+		"active.md": unknownTestDoc(vaultMarkdownDoc{
+			ID: id, CreatedAt: "2024-01-01T00:00:00Z", Text: body,
+		}),
+	})
+	if status != http.StatusOK || resp["stored"] != float64(0) || resp["skipped"] != float64(1) {
+		t.Fatalf("active oversized status=%d response=%v", status, resp)
+	}
+}

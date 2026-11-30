@@ -1168,7 +1168,13 @@ func validateVaultImportRecord(rec vaultRecord, tenantID string, seen map[string
 	}
 	if rec.Text == "" {
 		if err := validateGeneratedEmbedding(rec.Embedding); err != nil {
-			return fmt.Errorf("textless record requires a valid embedding: %w", err)
+			// Version-1 backups could contain vector-only entries whose vector
+			// was not exported. The old importer skipped those entries and
+			// restored the readable records; keep that compatibility only for
+			// legacy archives. Newer archives still fail closed.
+			if !allowLegacyEmptyTime || len(rec.Embedding) != 0 {
+				return fmt.Errorf("textless record requires a valid embedding: %w", err)
+			}
 		}
 	}
 	return nil
@@ -1225,6 +1231,37 @@ func (s *Server) reconcileVaultWrite(ctx context.Context, tenantID string, sv st
 // unknown-time schema. Old manifests have no unknown_created_at key; new ones
 // always carry it, even when the count is zero. An invalid manifest is treated
 // as new/strict rather than silently enabling the legacy fallback.
+// skipJSONValue consumes one complete JSON value without retaining it.
+func skipJSONValue(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	switch tok {
+	case json.Delim('{'):
+		for dec.More() {
+			if _, err := dec.Token(); err != nil {
+				return err
+			}
+			if err := skipJSONValue(dec); err != nil {
+				return err
+			}
+		}
+		_, err = dec.Token()
+		return err
+	case json.Delim('['):
+		for dec.More() {
+			if err := skipJSONValue(dec); err != nil {
+				return err
+			}
+		}
+		_, err = dec.Token()
+		return err
+	default:
+		return nil
+	}
+}
+
 func inspectVaultManifest(zr *zip.Reader) (allowLegacyEmptyTime, validEmpty bool) {
 	allowLegacyEmptyTime = true
 	for _, f := range zr.File {
@@ -1235,23 +1272,68 @@ func inspectVaultManifest(zr *zip.Reader) (allowLegacyEmptyTime, validEmpty bool
 		if err != nil {
 			return false, false
 		}
-		var header struct {
-			Format           string `json:"format"`
-			Count            int    `json:"count"`
-			UnknownCreatedAt *int   `json:"unknown_created_at"`
-		}
-		err = json.NewDecoder(io.LimitReader(rc, 1<<20)).Decode(&header)
-		_ = rc.Close()
-		if err != nil {
+		defer rc.Close()
+		dec := json.NewDecoder(io.LimitReader(rc, maxVaultEntryBytes+1))
+		tok, err := dec.Token()
+		if err != nil || tok != json.Delim('{') {
 			return false, false
 		}
-		if header.UnknownCreatedAt != nil {
+		format := ""
+		count := 0
+		hasUnknownCreatedAt := false
+		for dec.More() {
+			keyToken, err := dec.Token()
+			if err != nil {
+				return false, false
+			}
+			key, _ := keyToken.(string)
+			switch key {
+			case "format":
+				if err := dec.Decode(&format); err != nil {
+					return false, false
+				}
+			case "count":
+				if err := dec.Decode(&count); err != nil {
+					return false, false
+				}
+			case "unknown_created_at":
+				var n int
+				if err := dec.Decode(&n); err != nil {
+					return false, false
+				}
+				hasUnknownCreatedAt = true
+			case "records":
+				// Skip the rows without retaining them; header fields may
+				// appear on either side after a reserialization.
+				if err := skipJSONValue(dec); err != nil {
+					return false, false
+				}
+			default:
+				var skip json.RawMessage
+				if err := dec.Decode(&skip); err != nil {
+					return false, false
+				}
+			}
+		}
+		if hasUnknownCreatedAt {
 			allowLegacyEmptyTime = false
 		}
-		validEmpty = header.Format == vaultExportFormat && header.Count == 0
+		validEmpty = format == vaultExportFormat && count == 0
 		break
 	}
 	return allowLegacyEmptyTime, validEmpty
+}
+
+// vaultImportNeedsEmbedding reports whether a record that is already active
+// with a stored hash will be skipped/reindexed rather than re-embedded. A
+// dangling membership does not count as active.
+func (s *Server) vaultImportNeedsEmbedding(ctx context.Context, tenantID, id string) bool {
+	member, err := s.rdb.SIsMember(ctx, vecSetKey(tenantID), id).Result()
+	if err != nil || !member {
+		return true
+	}
+	n, err := s.rdb.HLen(ctx, vecKey(tenantID, id)).Result()
+	return err != nil || n == 0
 }
 
 func (s *Server) importVault(w http.ResponseWriter, r *http.Request, store func(context.Context, string, storedVector) (error, error)) {
@@ -1392,6 +1474,15 @@ func (s *Server) importVault(w http.ResponseWriter, r *http.Request, store func(
 			if firstErr == "" {
 				firstErr = "entry " + f.Name + ": " + verr.Error()
 			}
+		} else if rec.Text != "" && s.config != nil && s.config.Embed.StrictInput &&
+			len(rec.Text) > maxEmbedTextBytes && s.vaultImportNeedsEmbedding(ctx, tenantID, rec.ID) {
+			// The write pass would reject this during embedding, after earlier
+			// records had already been stored. Catch it in the zero-write pass.
+			// An already-active record is skipped/reindexed without embedding.
+			invalid++
+			if firstErr == "" {
+				firstErr = "entry " + f.Name + ": embedding input exceeds " + strconv.Itoa(maxEmbedTextBytes) + " bytes"
+			}
 		}
 	}
 	if checked == 0 {
@@ -1504,7 +1595,16 @@ func (s *Server) importVault(w http.ResponseWriter, r *http.Request, store func(
 						log.Printf("vault import active-record reindex failed tenant=%s id=%s: %v", tenantID, rec.ID, ierr)
 						indexFailed++
 					} else {
-						repaired++
+						// reindexActiveDoc is a no-op if consolidation moved the
+						// record between the membership check and projection.
+						// Only count a repair when the active hash now confirms it.
+						current, cerr := s.rdb.HGetAll(ctx, vecKey(tenantID, rec.ID)).Result()
+						active, aerr := s.rdb.SIsMember(ctx, vecSetKey(tenantID), rec.ID).Result()
+						if cerr != nil || aerr != nil || !active || current["indexed_revision"] != semanticRevision(current) {
+							indexFailed++
+						} else {
+							repaired++
+						}
 					}
 				}
 				skipped++
@@ -1528,6 +1628,12 @@ func (s *Server) importVault(w http.ResponseWriter, r *http.Request, store func(
 		var emb []float32
 		var model string
 		if rec.Text == "" {
+			if len(rec.Embedding) == 0 {
+				// Legacy vector-only entry with no exported vector: nothing to
+				// restore; skip it rather than storing a dead record.
+				skipped++
+				continue
+			}
 			emb, model = rec.Embedding, rec.EmbeddingModel
 		} else {
 			var eerr error

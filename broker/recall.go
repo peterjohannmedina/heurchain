@@ -375,7 +375,7 @@ func runRecallSearch(ctx context.Context, rdb *redis.Client, tenant, text, agent
 			res.Text = hydratedText
 			res.AgentID = data["agent_id"]
 			res.Tags = parseTags(data["tags"])
-			res.CreatedAt = data["created_at"]
+			res.CreatedAt = displayCreatedAt(data["created_at"])
 			res.CreatedAtState = data["created_at_state"]
 			if json.Valid([]byte(data["metadata"])) {
 				res.Metadata = json.RawMessage(data["metadata"])

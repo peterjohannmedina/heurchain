@@ -249,7 +249,7 @@ func recentAgentMemories(ctx context.Context, rdb *redis.Client, tenantID, agent
 			ID:             id,
 			Text:           data["text"],
 			Tags:           parseTags(data["tags"]),
-			CreatedAt:      data["created_at"],
+			CreatedAt:      displayCreatedAt(data["created_at"]),
 			CreatedAtState: data["created_at_state"],
 		}
 		if raw := data["metadata"]; raw != "" {

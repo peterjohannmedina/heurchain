@@ -228,6 +228,18 @@ end
 return 'unconfirmed'
 `)
 
+// displayCreatedAt returns a JSON date-time for API rows. Legacy Redis data may
+// store Unix seconds; normalize those without changing an explicit unknown.
+func displayCreatedAt(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if t, ok := parseCreatedAt(raw); ok {
+		return t.UTC().Format(time.RFC3339Nano)
+	}
+	return raw
+}
+
 type memoryRecord struct {
 	ID             string          `json:"id"`
 	Revision       int64           `json:"revision"`
@@ -262,7 +274,7 @@ func memoryRecordFromFields(id, status string, fields map[string]string) memoryR
 	if namespace == "" {
 		namespace = "notes"
 	}
-	return memoryRecord{ID: id, Revision: revision, Status: status, Text: vaultRecordText(fields, metadata), AgentID: fields["agent_id"], Tags: parseTags(fields["tags"]), Metadata: meta, Namespace: namespace, CreatedAt: fields["created_at"], CreatedAtState: fields["created_at_state"], UpdatedAt: updated, ChangeReason: fields["change_reason"]}
+	return memoryRecord{ID: id, Revision: revision, Status: status, Text: vaultRecordText(fields, metadata), AgentID: fields["agent_id"], Tags: parseTags(fields["tags"]), Metadata: meta, Namespace: namespace, CreatedAt: displayCreatedAt(fields["created_at"]), CreatedAtState: fields["created_at_state"], UpdatedAt: updated, ChangeReason: fields["change_reason"]}
 }
 
 // One Redis operation prevents a move/delete between active and vault reads.
