@@ -365,6 +365,7 @@ func (s *Server) streamVaultZIP(ctx context.Context, out io.Writer, tenantID str
 var vaultExportFieldNames = []string{
 	"metadata", "text", "agent_id", "created_at", "tags",
 	"namespace", "revision", "record_kind", "updated_at", "embedding_model",
+	"created_at_state",
 }
 
 // Atomically resolve the current location of each observed ID. A promotion
@@ -440,18 +441,26 @@ func writeVaultEntry(zw *zip.Writer, tenantID, id, name, status string, data map
 		prettyMeta = []byte("{}")
 	}
 
+	createdAtState := data["created_at_state"]
+	if createdAtState == "" && data["created_at"] == "" {
+		// Legacy records written before created_at existed have no stored
+		// time. Export them explicitly unknown so the same broker can restore
+		// its own backup instead of rejecting an ambiguous empty timestamp.
+		createdAtState = "unknown"
+	}
 	doc := vaultMarkdownDoc{
-		ID:         id,
-		Tenant:     tenantID,
-		AgentID:    agentID,
-		CreatedAt:  data["created_at"],
-		UpdatedAt:  data["updated_at"],
-		Namespace:  data["namespace"],
-		Revision:   data["revision"],
-		RecordKind: data["record_kind"],
-		Tags:       parseTags(data["tags"]),
-		Text:       textContent,
-		MetaJSON:   prettyMeta,
+		ID:             id,
+		Tenant:         tenantID,
+		AgentID:        agentID,
+		CreatedAt:      data["created_at"],
+		CreatedAtState: createdAtState,
+		UpdatedAt:      data["updated_at"],
+		Namespace:      data["namespace"],
+		Revision:       data["revision"],
+		RecordKind:     data["record_kind"],
+		Tags:           parseTags(data["tags"]),
+		Text:           textContent,
+		MetaJSON:       prettyMeta,
 	}
 	if textContent == "" {
 		// Re-encode rather than paste the stored field: it goes into the
@@ -472,14 +481,15 @@ func writeVaultEntry(zw *zip.Writer, tenantID, id, name, status string, data map
 		revision = 1 // records written before revisions existed, as /memory/get reports them
 	}
 	entry := vaultManifestEntry{
-		ID:         id,
-		File:       name,
-		Status:     status,
-		Revision:   revision,
-		UpdatedAt:  data["updated_at"],
-		TextBytes:  len(textContent),
-		TextSHA256: sha256Hex(textContent),
-		FileSHA256: sha256Hex(mdContent),
+		ID:             id,
+		File:           name,
+		Status:         status,
+		Revision:       revision,
+		UpdatedAt:      data["updated_at"],
+		CreatedAtState: createdAtState,
+		TextBytes:      len(textContent),
+		TextSHA256:     sha256Hex(textContent),
+		FileSHA256:     sha256Hex(mdContent),
 	}
 
 	fw, err := zw.Create(name)
@@ -917,7 +927,7 @@ func rehydrateVaultDocWithAfterProjection(
 // bumped a timestamp.
 func activeDocFingerprint(data map[string]string) string {
 	h := fnv.New128a()
-	for _, field := range []string{"text", "metadata", "embedding", "agent_id", "tags", "namespace", "embedding_model", "revision", "index_revision"} {
+	for _, field := range []string{"text", "metadata", "embedding", "agent_id", "tags", "namespace", "embedding_model", "revision", "index_revision", "created_at_state"} {
 		_, _ = h.Write([]byte(field))
 		_, _ = h.Write([]byte{0})
 		_, _ = h.Write([]byte(data[field]))
@@ -1054,6 +1064,122 @@ func (s *Server) finishVaultRehydrate(w http.ResponseWriter, r *http.Request, te
 	respondJSON(w, map[string]interface{}{"rehydrated": true, "doc_id": docID, "duration_ms": durationMS})
 }
 
+var vaultImportRecordLimit = 100000
+
+func writeJSONStatus(w http.ResponseWriter, status int, payload interface{}) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+// normalizeKnownCreatedAt accepts the timestamp shapes the archive has carried
+// without ever falling back to import time. It returns false when the value is
+// not a real timestamp.
+func normalizeKnownCreatedAt(raw string) (string, bool) {
+	if t, ok := parseCreatedAt(raw); ok {
+		return t.UTC().Format(time.RFC3339), true
+	}
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		"2006-01-02T15:04:05",
+		"2006-01-02 15:04:05",
+		"2006-01-02",
+	} {
+		if t, err := time.Parse(layout, raw); err == nil {
+			return t.UTC().Format(time.RFC3339), true
+		}
+	}
+	return "", false
+}
+
+// importedCreatedAt returns the stored created_at and its explicit state. An
+// unknown value is preserved as empty + "unknown"; it is never replaced with
+// import time. A parseable value returns "known", an input-only marker that
+// distinguishes it from an old-client update that carries no time field.
+func importedCreatedAt(rec vaultRecord, allowLegacyEmptyTime bool) (string, string, bool) {
+	if rec.CreatedAtState == "unknown" {
+		if rec.CreatedAt != "" {
+			return "", "", false
+		}
+		return "", "unknown", true
+	}
+	if rec.CreatedAt == "" {
+		// Old broker archives had no created_at_state. Their empty timestamp
+		// means the original time was not carried, so preserving it as unknown
+		// is honest and keeps the backup restorable. New archives signal the
+		// schema with manifest. The caller decides which case this is.
+		if rec.CreatedAtState == "" && allowLegacyEmptyTime {
+			return "", "unknown", true
+		}
+		return "", "", false
+	}
+	normalized, ok := normalizeKnownCreatedAt(rec.CreatedAt)
+	if !ok {
+		return "", "", false
+	}
+	// The explicit-known marker distinguishes an archive timestamp from an
+	// ordinary old-client update, which carries no creation-time field and
+	// must preserve an already-stored unknown state.
+	return normalized, "known", true
+}
+
+// validateVaultImportRecord performs the whole-record validation used by the
+// preflight pass. Nothing is written until every entry passes.
+func validateVaultImportRecord(rec vaultRecord, tenantID string, seen map[string]bool, allowLegacyEmptyTime bool) error {
+	if rec.ID == "" || !validID.MatchString(rec.ID) {
+		return fmt.Errorf("invalid record ID %q", rec.ID)
+	}
+	if seen[rec.ID] {
+		return fmt.Errorf("duplicate record ID %q in one archive", rec.ID)
+	}
+	seen[rec.ID] = true
+	if rec.Tenant != tenantID {
+		return fmt.Errorf("record tenant %q does not match import tenant %q", rec.Tenant, tenantID)
+	}
+	if rec.AgentID != "" && rec.AgentID != "unspecified" && !validID.MatchString(rec.AgentID) {
+		return fmt.Errorf("invalid agent_id %q", rec.AgentID)
+	}
+	if _, err := resolveNamespace(rec.Namespace); err != nil {
+		return fmt.Errorf("invalid namespace: %w", err)
+	}
+	if err := validateTags(rec.Tags); err != nil {
+		return fmt.Errorf("invalid tags: %w", err)
+	}
+	switch rec.CreatedAtState {
+	case "unknown":
+		if rec.CreatedAt != "" {
+			return fmt.Errorf("created_at_state unknown requires an empty created_at")
+		}
+	case "", "known":
+		if rec.CreatedAt == "" {
+			if rec.CreatedAtState == "" && allowLegacyEmptyTime {
+				break
+			}
+			return fmt.Errorf("missing created_at; use created_at_state: unknown explicitly")
+		}
+		if _, ok := normalizeKnownCreatedAt(rec.CreatedAt); !ok {
+			return fmt.Errorf("unparseable created_at %q", rec.CreatedAt)
+		}
+	default:
+		return fmt.Errorf("unsupported created_at_state %q", rec.CreatedAtState)
+	}
+	if rec.RecordKind != "" && rec.RecordKind != "checkpoint" {
+		return fmt.Errorf("unsupported record_kind %q", rec.RecordKind)
+	}
+	if rec.Text == "" {
+		if err := validateGeneratedEmbedding(rec.Embedding); err != nil {
+			// Version-1 backups could contain vector-only entries whose vector
+			// was not exported. The old importer skipped those entries and
+			// restored the readable records; keep that compatibility only for
+			// legacy archives. Newer archives still fail closed.
+			if !allowLegacyEmptyTime || len(rec.Embedding) != 0 {
+				return fmt.Errorf("textless record requires a valid embedding: %w", err)
+			}
+		}
+	}
+	return nil
+}
+
 func (s *Server) handleVaultImport(w http.ResponseWriter, r *http.Request) {
 	s.importVault(w, r, s.restoreVaultRecord)
 }
@@ -1099,6 +1225,115 @@ func (s *Server) reconcileVaultWrite(ctx context.Context, tenantID string, sv st
 		return nil, reindexActiveDoc(checkCtx, s.rdb, tenantID, id)
 	}
 	return nil, nil
+}
+
+// inspectVaultManifest distinguishes an old archive from one written with the
+// unknown-time schema. Old manifests have no unknown_created_at key; new ones
+// always carry it, even when the count is zero. An invalid manifest is treated
+// as new/strict rather than silently enabling the legacy fallback.
+// skipJSONValue consumes one complete JSON value without retaining it.
+func skipJSONValue(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	switch tok {
+	case json.Delim('{'):
+		for dec.More() {
+			if _, err := dec.Token(); err != nil {
+				return err
+			}
+			if err := skipJSONValue(dec); err != nil {
+				return err
+			}
+		}
+		_, err = dec.Token()
+		return err
+	case json.Delim('['):
+		for dec.More() {
+			if err := skipJSONValue(dec); err != nil {
+				return err
+			}
+		}
+		_, err = dec.Token()
+		return err
+	default:
+		return nil
+	}
+}
+
+func inspectVaultManifest(zr *zip.Reader) (allowLegacyEmptyTime, validEmpty bool) {
+	allowLegacyEmptyTime = true
+	for _, f := range zr.File {
+		if f.Name != vaultManifestName {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return false, false
+		}
+		defer rc.Close()
+		dec := json.NewDecoder(io.LimitReader(rc, maxVaultEntryBytes+1))
+		tok, err := dec.Token()
+		if err != nil || tok != json.Delim('{') {
+			return false, false
+		}
+		format := ""
+		count := 0
+		hasUnknownCreatedAt := false
+		for dec.More() {
+			keyToken, err := dec.Token()
+			if err != nil {
+				return false, false
+			}
+			key, _ := keyToken.(string)
+			switch key {
+			case "format":
+				if err := dec.Decode(&format); err != nil {
+					return false, false
+				}
+			case "count":
+				if err := dec.Decode(&count); err != nil {
+					return false, false
+				}
+			case "unknown_created_at":
+				var n int
+				if err := dec.Decode(&n); err != nil {
+					return false, false
+				}
+				hasUnknownCreatedAt = true
+			case "records":
+				// Skip the rows without retaining them; header fields may
+				// appear on either side after a reserialization.
+				if err := skipJSONValue(dec); err != nil {
+					return false, false
+				}
+			default:
+				var skip json.RawMessage
+				if err := dec.Decode(&skip); err != nil {
+					return false, false
+				}
+			}
+		}
+		if hasUnknownCreatedAt {
+			allowLegacyEmptyTime = false
+		}
+		validEmpty = format == vaultExportFormat && count == 0
+		break
+	}
+	return allowLegacyEmptyTime, validEmpty
+}
+
+// vaultImportNeedsEmbedding reports whether a record that is already active
+// with a stored hash will be skipped/reindexed rather than re-embedded. A
+// dangling membership does not count as active.
+func (s *Server) vaultImportNeedsEmbedding(ctx context.Context, tenantID, id string) bool {
+	member, err := s.rdb.SIsMember(ctx, vecSetKey(tenantID), id).Result()
+	if err != nil || !member {
+		return true
+	}
+	n, err := s.rdb.HLen(ctx, vecKey(tenantID, id)).Result()
+	return err != nil || n == 0
 }
 
 func (s *Server) importVault(w http.ResponseWriter, r *http.Request, store func(context.Context, string, storedVector) (error, error)) {
@@ -1194,8 +1429,115 @@ func (s *Server) importVault(w http.ResponseWriter, r *http.Request, store func(
 		jsonError(w, "invalid zip archive", http.StatusBadRequest)
 		return
 	}
+	allowLegacyEmptyTime, validEmptyArchive := inspectVaultManifest(zr)
 
-	var imported, skipped, failed, unconfirmed int
+	// Preflight pass: parse and validate every Markdown entry before writing a
+	// byte. Invalid input therefore changes neither Redis nor SQLite. The pass
+	// discards parsed records, so memory stays bounded; the write pass reparses.
+	limit := vaultImportRecordLimit
+	if s.config != nil && s.config.Server.VaultImportRecordLimit > 0 {
+		limit = s.config.Server.VaultImportRecordLimit
+	}
+	checked, invalid := 0, 0
+	firstErr := ""
+	limitReached := false
+	seen := map[string]bool{}
+	for _, f := range zr.File {
+		if ctx.Err() != nil {
+			break
+		}
+		if f.FileInfo().IsDir() || !strings.HasSuffix(f.Name, ".md") {
+			continue
+		}
+		checked++
+		if checked > limit {
+			limitReached = true
+			if firstErr == "" {
+				firstErr = "archive exceeds the import record limit"
+			}
+			invalid = checked
+			break
+		}
+		rec, perr := parseVaultMarkdown(f)
+		if perr != nil {
+			invalid++
+			if strings.Contains(perr.Error(), "byte limit") {
+				limitReached = true
+			}
+			if firstErr == "" {
+				firstErr = "entry " + f.Name + ": " + perr.Error()
+			}
+			continue
+		}
+		if verr := validateVaultImportRecord(rec, tenantID, seen, allowLegacyEmptyTime); verr != nil {
+			invalid++
+			if firstErr == "" {
+				firstErr = "entry " + f.Name + ": " + verr.Error()
+			}
+		} else if rec.Text != "" && s.config != nil && s.config.Embed.StrictInput &&
+			len(rec.Text) > maxEmbedTextBytes && s.vaultImportNeedsEmbedding(ctx, tenantID, rec.ID) {
+			// The write pass would reject this during embedding, after earlier
+			// records had already been stored. Catch it in the zero-write pass.
+			// An already-active record is skipped/reindexed without embedding.
+			invalid++
+			if firstErr == "" {
+				firstErr = "entry " + f.Name + ": embedding input exceeds " + strconv.Itoa(maxEmbedTextBytes) + " bytes"
+			}
+		}
+	}
+	if checked == 0 {
+		if validEmptyArchive {
+			writeJSONStatus(w, http.StatusOK, map[string]interface{}{
+				"checked": 0, "validated": 0, "stored": 0, "imported": 0,
+				"indexed": 0, "index_failed": 0, "skipped": 0, "repaired": 0,
+				"failed": 0, "limit_reached": false,
+			})
+			return
+		}
+		invalid = 1
+		firstErr = "archive contains no Markdown records"
+	}
+	if err := ctx.Err(); err != nil {
+		status := http.StatusServiceUnavailable
+		if errors.Is(err, context.DeadlineExceeded) {
+			status = http.StatusGatewayTimeout
+		}
+		writeJSONStatus(w, status, map[string]interface{}{
+			"error":   "import interrupted during preflight; no records were written",
+			"checked": checked, "validated": 0, "stored": 0, "imported": 0,
+			"indexed": 0, "index_failed": 0, "skipped": 0, "failed": 0,
+			"limit_reached": false, "interruption": err.Error(),
+		})
+		return
+	}
+	if invalid > 0 || limitReached {
+		status := http.StatusBadRequest
+		if limitReached {
+			status = http.StatusRequestEntityTooLarge
+		}
+		validated := checked - invalid
+		if validated < 0 {
+			validated = 0
+		}
+		writeJSONStatus(w, status, map[string]interface{}{
+			"error":         "import preflight failed; no records were written",
+			"reason":        firstErr,
+			"checked":       checked,
+			"validated":     validated,
+			"stored":        0,
+			"imported":      0,
+			"indexed":       0,
+			"index_failed":  0,
+			"skipped":       0,
+			"failed":        invalid,
+			"limit_reached": limitReached,
+		})
+		log.Printf("vault import preflight failed tenant=%s checked=%d invalid=%d limit=%t: %s",
+			tenantID, checked, invalid, limitReached, firstErr)
+		return
+	}
+
+	var imported, stored, indexed, indexFailed, skipped, repaired, failed, unconfirmed int
 	for _, f := range zr.File {
 		if ctx.Err() != nil {
 			break
@@ -1206,18 +1548,14 @@ func (s *Server) importVault(w http.ResponseWriter, r *http.Request, store func(
 
 		rec, perr := parseVaultMarkdown(f)
 		if perr != nil {
-			log.Printf("vault import parse error tenant=%s entry=%s: %v", tenantID, f.Name, perr)
-			failed++
-			continue
-		}
-		if rec.ID == "" || !validID.MatchString(rec.ID) {
+			// The preflight parsed this same entry successfully. A failure here
+			// is a storage-side inconsistency, not something to report as success.
 			failed++
 			continue
 		}
 
-		// Tenant ownership: the export tags each record with its origin tenant.
-		// Refuse records whose frontmatter tenant disagrees with the target so a
-		// caller can't smuggle another tenant's data in under their own header.
+		// Tenant ownership: preflight already requires a match; keep the
+		// defence here as well.
 		if rec.Tenant != "" && rec.Tenant != tenantID {
 			skipped++
 			continue
@@ -1227,7 +1565,11 @@ func (s *Server) importVault(w http.ResponseWriter, r *http.Request, store func(
 			continue
 		}
 
-		// Skip duplicates already present in active working memory.
+		// Skip records already present in active working memory. A record whose
+		// membership is missing but whose hash remains is not skipped: the
+		// store path repairs membership and queues projection, and the receipt
+		// reports Changed=false so it is counted as skipped/repaired rather than
+		// a new import. This preserves the #24 replay/receipt behavior.
 		exists, err := s.rdb.SIsMember(ctx, vecSetKey(tenantID), rec.ID).Result()
 		if err != nil {
 			log.Printf("vault import duplicate check failed tenant=%s id=%s: %v", tenantID, rec.ID, err)
@@ -1235,14 +1577,44 @@ func (s *Server) importVault(w http.ResponseWriter, r *http.Request, store func(
 			continue
 		}
 		if exists {
-			skipped++
-			continue
+			// A retry after an index outage must retry the projection even
+			// though the record is already active. This repairs without
+			// rewriting the record, adding history, or charging again.
+			fields, ferr := s.rdb.HGetAll(ctx, vecKey(tenantID, rec.ID)).Result()
+			if ferr != nil {
+				log.Printf("vault import active-record read failed tenant=%s id=%s: %v", tenantID, rec.ID, ferr)
+				failed++
+				continue
+			}
+			// A dangling set membership with no hash is not an active record.
+			// Fall through to the normal restore path rather than reporting a
+			// repair for content that is still missing.
+			if len(fields) > 0 {
+				if fields["indexed_revision"] != semanticRevision(fields) {
+					if ierr := reindexActiveDoc(ctx, s.rdb, tenantID, rec.ID); ierr != nil {
+						log.Printf("vault import active-record reindex failed tenant=%s id=%s: %v", tenantID, rec.ID, ierr)
+						indexFailed++
+					} else {
+						// reindexActiveDoc is a no-op if consolidation moved the
+						// record between the membership check and projection.
+						// Only count a repair when the active hash now confirms it.
+						current, cerr := s.rdb.HGetAll(ctx, vecKey(tenantID, rec.ID)).Result()
+						active, aerr := s.rdb.SIsMember(ctx, vecSetKey(tenantID), rec.ID).Result()
+						if cerr != nil || aerr != nil || !active || current["indexed_revision"] != semanticRevision(current) {
+							indexFailed++
+						} else {
+							repaired++
+						}
+					}
+				}
+				skipped++
+				continue
+			}
 		}
 
 		// The decay tier is validated before any model compute is spent, and
 		// by the same rule /store applies: an unknown namespace is refused, not
-		// quietly mapped to the default rate. The record counts as failed so
-		// the summary shows it, for the reason given for tags below.
+		// quietly mapped to the default rate.
 		namespace, nerr := resolveNamespace(rec.Namespace)
 		if nerr != nil {
 			log.Printf("vault import invalid namespace tenant=%s id=%s: %v", tenantID, rec.ID, nerr)
@@ -1252,13 +1624,13 @@ func (s *Server) importVault(w http.ResponseWriter, r *http.Request, store func(
 
 		// A record with text is re-embedded from that text, so the restored
 		// vector always matches the body and this deployment's model. A record
-		// with no text was stored as a bare vector; the archive carries that
-		// vector and it is restored as it was. With neither there is nothing to
-		// index, and the record is skipped rather than stored as a dead vector.
+		// with no text carries its vector, validated in preflight.
 		var emb []float32
 		var model string
 		if rec.Text == "" {
-			if validateGeneratedEmbedding(rec.Embedding) != nil {
+			if len(rec.Embedding) == 0 {
+				// Legacy vector-only entry with no exported vector: nothing to
+				// restore; skip it rather than storing a dead record.
 				skipped++
 				continue
 			}
@@ -1279,82 +1651,38 @@ func (s *Server) importVault(w http.ResponseWriter, r *http.Request, store func(
 		}
 
 		// The body is NOT also written into metadata.text.
-		//
-		// An earlier import wrote rec.Text to both places, so a restored record
-		// carried a second full copy of its body inside the metadata blob —
-		// doubling the Redis footprint of every imported memory. No reader
-		// needed it: the export resolves the body through vaultRecordText,
-		// which prefers the canonical top-level "text" field and only falls
-		// back to metadata.text for records an older import wrote that way, and
-		// the canonical field is set on the storedVector below. The metadata
-		// blob is the caller's own metadata, so it is stored as the archive
-		// carried it, untouched.
 		metaMap := rec.Metadata
 		if metaMap == nil {
 			metaMap = map[string]interface{}{}
 		}
-		// A stale "text" from the archive's own metadata block is dropped: the
-		// body is recovered from the Markdown body, and leaving the archived
-		// copy in place would resurrect exactly the duplicate this avoids.
 		delete(metaMap, "text")
 		metaJSON, merr := json.Marshal(metaMap)
 		if merr != nil {
 			metaJSON = []byte(`{}`)
 		}
 
-		// The archive is caller-supplied, so its frontmatter tags reach the same
-		// store path as /store input and must clear the same taxonomy. Without
-		// this, an import could write tag sets that /store refuses — tags
-		// stored only because they arrived through the restore door, and
-		// thereafter a permanent exception to the rule the API enforces. The
-		// record counts as failed (not skipped) so the caller sees it in the
-		// summary rather than silently losing data it believed it restored.
-		if err := validateTags(rec.Tags); err != nil {
-			log.Printf("vault import invalid tags tenant=%s id=%s: %v", tenantID, rec.ID, err)
+		createdAt, createdAtState, ok := importedCreatedAt(rec, allowLegacyEmptyTime)
+		if !ok {
 			failed++
 			continue
 		}
 
-		// Normalize created_at before it is stored.
-		//
-		// The value comes from the archive's YAML frontmatter and is written to
-		// Redis, used as the promotion-ordering key, and echoed back on export,
-		// so anything that is not a real timestamp becomes a permanent
-		// unorderable record. Two distinct cases:
-		//
-		//   - empty: the export omits created_at only for records written before
-		//     the field existed. Substituting now is the same default /store
-		//     applies, and there is no information to report, so it is silent.
-		//   - non-empty but unparseable: the archive says something about when
-		//     this record was made and we cannot honour it. Falling back to now
-		//     keeps the record usable; the log line is what makes the loss
-		//     visible, because the alternative (rejecting the record) would fail
-		//     an entire restore over one bad frontmatter line.
-		createdAt := normalizeImportedCreatedAt(rec.CreatedAt, func(orig, fallback string) {
-			log.Printf("vault import unparseable created_at tenant=%s id=%s was=%q using=%q",
-				tenantID, rec.ID, orig, fallback)
-		})
-
 		sv := storedVector{
-			Receipt: &memoryWriteReceipt{},
-			ID:      rec.ID,
-			AgentID: agentID,
-			Tags:    rec.Tags,
-			// Populate the canonical top-level "text" hash field. Without it an
-			// imported record carries its body only under metadata.text, and
-			// every other reader — /search and /query result hydration,
-			// /session/<id> context — reads data["text"] and returns an empty
-			// body for it.
-			Text:      rec.Text,
-			Embedding: emb,
-			Metadata:  json.RawMessage(metaJSON),
-			Namespace: namespace,
-			CreatedAt: createdAt,
-			Model:     model,
+			Receipt:        &memoryWriteReceipt{},
+			ID:             rec.ID,
+			AgentID:        agentID,
+			Tags:           rec.Tags,
+			Text:           rec.Text,
+			Embedding:      emb,
+			Metadata:       json.RawMessage(metaJSON),
+			Namespace:      namespace,
+			CreatedAt:      createdAt,
+			CreatedAtState: createdAtState,
+			Model:          model,
 		}
 		// A checkpoint is immutable once written. Restoring it as an ordinary
 		// record would make it correctable. No other kind is accepted from an
-		// archive.
+		// archive (preflight rejects it).
 		if rec.RecordKind == "checkpoint" {
 			sv.RecordKind = "checkpoint"
 		}
@@ -1378,20 +1706,51 @@ func (s *Server) importVault(w http.ResponseWriter, r *http.Request, store func(
 		}
 		if indexErr != nil {
 			log.Printf("vault import indexing incomplete tenant=%s id=%s: %v", tenantID, rec.ID, indexErr)
+			indexFailed++
 		}
 
+		// A confirmed write can land in the archived tier when an uncertain
+		// reply is reconciled after a sweep. That is stored content, not an
+		// active indexed import; count the two separately.
+		indexedNow := indexErr == nil
+		if indexedNow {
+			active, aerr := s.rdb.SIsMember(ctx, vecSetKey(tenantID), rec.ID).Result()
+			if aerr != nil {
+				log.Printf("vault import active membership check failed tenant=%s id=%s: %v", tenantID, rec.ID, aerr)
+				indexedNow = false
+				indexFailed++
+			} else if !active {
+				indexedNow = false
+			}
+		}
 		if sv.Receipt.Changed {
-			imported++
+			stored++
+			if indexedNow {
+				imported++
+				indexed++
+			}
 		} else {
+			// A replay that repaired membership/projection is a skip, not an
+			// import; count it separately when the index repair succeeded.
 			skipped++
+			if indexedNow {
+				repaired++
+			}
 		}
 	}
 
 	workErr := ctx.Err()
 	resp := map[string]interface{}{
-		"imported": imported,
-		"skipped":  skipped,
-		"failed":   failed,
+		"checked":       checked,
+		"validated":     checked,
+		"stored":        stored,
+		"imported":      imported,
+		"indexed":       indexed,
+		"index_failed":  indexFailed,
+		"skipped":       skipped,
+		"repaired":      repaired,
+		"failed":        failed,
+		"limit_reached": false,
 	}
 	if unconfirmed > 0 {
 		resp["unconfirmed"] = unconfirmed
@@ -1403,44 +1762,53 @@ func (s *Server) importVault(w http.ResponseWriter, r *http.Request, store func(
 	}
 	details := fmt.Sprintf("admin basic auth; imported=%d skipped=%d failed=%d unconfirmed=%d",
 		imported, skipped, failed, unconfirmed)
+	details += fmt.Sprintf("; stored=%d indexed=%d index_failed=%d repaired=%d",
+		stored, indexed, indexFailed, repaired)
 	if interruption != "" {
 		details += "; interruption=" + interruption
 	}
 	log.Printf("vault import tenant=%s %s", tenantID, details)
 
 	// Persist the partial outcome even when the request context is gone.
+	// Account for changed content only; a replay repair does not bill or audit
+	// another store. This preserves the #24 accounting boundary.
 	accountCtx, cancelAccounting := context.WithTimeout(context.WithoutCancel(r.Context()), reserve/2)
 	defer cancelAccounting()
-	s.auditAction(r.WithContext(accountCtx), tenantID, "admin", "vault.import", "", workErr == nil && failed == 0 && unconfirmed == 0, details)
-	if imported > 0 {
+	s.auditAction(r.WithContext(accountCtx), tenantID, "admin", "vault.import", "", workErr == nil && failed == 0 && unconfirmed == 0 && indexFailed == 0, details)
+	if stored > 0 {
 		if _, err := s.db.ExecContext(accountCtx,
 			`INSERT INTO usage_events (tenant_id, event_type, vectors_stored) VALUES (?, 'store', ?)`,
-			tenantID, imported); err != nil {
+			tenantID, stored); err != nil {
 			log.Printf("usage_events write failed tenant=%s: %v", tenantID, err)
 		}
 	}
+
+	status := http.StatusOK
+	if indexFailed > 0 {
+		status = http.StatusAccepted
+		resp["indexing_incomplete"] = true
+		resp["warning"] = "records were stored but not fully indexed; retry or inspect the semantic index outbox"
+	}
 	if workErr != nil {
-		status := http.StatusServiceUnavailable
+		status = http.StatusServiceUnavailable
 		if errors.Is(workErr, context.DeadlineExceeded) {
 			status = http.StatusGatewayTimeout
 		}
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(status)
 	}
-	respondJSON(w, resp)
+	writeJSONStatus(w, status, resp)
 }
 
-// vaultRecord is a single record parsed back out of an export Markdown file.
 type vaultRecord struct {
-	ID         string
-	Tenant     string
-	AgentID    string
-	CreatedAt  string
-	Namespace  string
-	RecordKind string
-	Tags       []string
-	Text       string
-	Metadata   map[string]interface{}
+	ID             string
+	Tenant         string
+	AgentID        string
+	CreatedAt      string
+	CreatedAtState string
+	Namespace      string
+	RecordKind     string
+	Tags           []string
+	Text           string
+	Metadata       map[string]interface{}
 
 	// Embedding and EmbeddingModel are present only for a record exported
 	// without text.
@@ -1536,6 +1904,8 @@ func parseVaultMarkdown(f *zip.File) (vaultRecord, error) {
 			rec.AgentID = parseFrontmatterScalar(val)
 		case "created_at":
 			rec.CreatedAt = parseFrontmatterScalar(val)
+		case "created_at_state":
+			rec.CreatedAtState = parseFrontmatterScalar(val)
 		case "namespace":
 			rec.Namespace = parseFrontmatterScalar(val)
 		case "record_kind":
@@ -1548,7 +1918,7 @@ func parseVaultMarkdown(f *zip.File) (vaultRecord, error) {
 			// A value that is not a flat number array is dropped whole: a
 			// failed decode still leaves the elements it got through, and a
 			// partial vector must not be stored as if it were the record's.
-			// A textless record without a usable vector is then skipped.
+			// Preflight then rejects a textless record without a usable vector.
 			if err := json.Unmarshal([]byte(val), &rec.Embedding); err != nil {
 				rec.Embedding = nil
 			}
@@ -1566,48 +1936,6 @@ func parseVaultMarkdown(f *zip.File) (vaultRecord, error) {
 	}
 
 	return rec, nil
-}
-
-// normalizeImportedCreatedAt returns a stored-form created_at for a record
-// being restored, and reports unparseable input through onFallback so the
-// caller can log it with the record id.
-//
-// Stored form is RFC3339, the format /store writes and the format every later
-// reader parses (consolidation's promotion ordering, demote's activation age).
-// The accepted inputs beyond RFC3339 are the shapes an archive in the wild
-// actually carries: RFC3339 with a lowercase t/z, a date with no time, and
-// SQLite's own "YYYY-MM-DD HH:MM:SS". Everything is emitted as RFC3339 UTC so
-// the stored value is uniform regardless of what the frontmatter held.
-//
-// Unparseable input is not an error: a restore is a bulk operation and one bad
-// frontmatter line must not fail it, and rejecting the record would discard the
-// memory the caller is trying to recover. onFallback may be nil.
-func normalizeImportedCreatedAt(raw string, onFallback func(orig, fallback string)) string {
-	fallback := time.Now().UTC().Format(time.RFC3339)
-	if raw == "" {
-		return fallback
-	}
-	// Legacy corpus exports preserve Unix seconds; keep their age/provenance
-	// instead of treating a valid old timestamp as a newly created memory.
-	if parsed, ok := parseCreatedAt(raw); ok {
-		return parsed.UTC().Format(time.RFC3339)
-	}
-	layouts := []string{
-		time.RFC3339Nano,
-		time.RFC3339,
-		"2006-01-02T15:04:05", // RFC3339 without a zone
-		"2006-01-02 15:04:05", // SQLite datetime()
-		"2006-01-02",          // date only
-	}
-	for _, layout := range layouts {
-		if t, err := time.Parse(layout, raw); err == nil {
-			return t.UTC().Format(time.RFC3339)
-		}
-	}
-	if onFallback != nil {
-		onFallback(raw, fallback)
-	}
-	return fallback
 }
 
 // ---------------------------------------------------------------------------

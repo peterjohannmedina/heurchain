@@ -61,10 +61,11 @@ type manifestAgentCount struct {
 }
 
 type manifestRecentItem struct {
-	ID        string   `json:"id"`
-	AgentID   string   `json:"agent_id,omitempty"`
-	Tags      []string `json:"tags,omitempty"`
-	CreatedAt string   `json:"created_at"`
+	ID             string   `json:"id"`
+	AgentID        string   `json:"agent_id,omitempty"`
+	Tags           []string `json:"tags,omitempty"`
+	CreatedAt      string   `json:"created_at,omitempty"`
+	CreatedAtState string   `json:"created_at_state,omitempty"`
 }
 
 func (s *Server) handleMemoryManifest(w http.ResponseWriter, r *http.Request) {
@@ -116,12 +117,13 @@ func buildManifest(ctx context.Context, rdb *redis.Client, tenantID string) (map
 	}
 
 	out := map[string]interface{}{
-		"total":        len(ids),
-		"tags":         []manifestTagCount{},
-		"agents":       []manifestAgentCount{},
-		"recent":       []manifestRecentItem{},
-		"tag_taxonomy": suggestedTagTaxonomy,
-		"generated_at": time.Now().UTC().Format(time.RFC3339),
+		"total":              len(ids),
+		"tags":               []manifestTagCount{},
+		"agents":             []manifestAgentCount{},
+		"recent":             []manifestRecentItem{},
+		"tag_taxonomy":       suggestedTagTaxonomy,
+		"generated_at":       time.Now().UTC().Format(time.RFC3339),
+		"unknown_created_at": 0,
 	}
 
 	if len(ids) == 0 {
@@ -143,6 +145,7 @@ func buildManifest(ctx context.Context, rdb *redis.Client, tenantID string) (map
 	agentCounts := make(map[string]int)
 	recent := make([]manifestRecentItem, 0, len(ids))
 	hidden := 0
+	unknownCreatedAt := 0
 
 	for i, id := range ids {
 		// Lifecycle tombstone: not counted, not listed.
@@ -162,11 +165,15 @@ func buildManifest(ctx context.Context, rdb *redis.Client, tenantID string) (map
 		if a := data["agent_id"]; a != "" {
 			agentCounts[a]++
 		}
+		if data["created_at_state"] == "unknown" {
+			unknownCreatedAt++
+		}
 		recent = append(recent, manifestRecentItem{
-			ID:        id,
-			AgentID:   data["agent_id"],
-			Tags:      tags,
-			CreatedAt: data["created_at"],
+			ID:             id,
+			AgentID:        data["agent_id"],
+			Tags:           tags,
+			CreatedAt:      displayCreatedAt(data["created_at"]),
+			CreatedAtState: data["created_at_state"],
 		})
 	}
 
@@ -205,6 +212,7 @@ func buildManifest(ctx context.Context, rdb *redis.Client, tenantID string) (map
 	out["tags"] = tagList
 	out["agents"] = agentList
 	out["recent"] = recent
+	out["unknown_created_at"] = unknownCreatedAt
 	return out, nil
 }
 

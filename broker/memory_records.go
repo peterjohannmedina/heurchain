@@ -118,11 +118,26 @@ if active and previous.index_revision == incoming.index_revision then
 end
 if tonumber(ARGV[2]) >= 0 and tonumber(ARGV[2]) ~= revision then return {-1, revision} end
 if previous.record_kind == 'checkpoint' and (incoming.record_kind ~= 'checkpoint' or previous.text ~= incoming.text or previous.agent_id ~= incoming.agent_id) then return {-3, revision} end
+-- "known" is an input-only marker used by the archive importer to distinguish
+-- an explicit timestamp from an ordinary old-client update that carries no
+-- creation-time field. Known records store no created_at_state.
+local explicitKnown = incoming.created_at_state == 'known'
+if explicitKnown then incoming.created_at_state = '' end
+-- An old-client /store update has no created_at_state. If the stored record
+-- has an explicit unknown time, keep it; dropping the state would leave an
+-- empty created_at that a later restore must reject as ambiguous.
+if not explicitKnown and #old > 0 and previous.created_at_state == 'unknown' and (incoming.created_at_state or '') == '' then
+  incoming.created_at_state = 'unknown'
+  incoming.created_at = ''
+end
 local same = #old > 0
 -- A missing legacy record_kind and the empty ordinary kind are equivalent.
-for _, k in ipairs({'text','agent_id','tags','metadata','namespace','embedding_model','embedding','record_kind'}) do
+for _, k in ipairs({'text','agent_id','tags','metadata','namespace','embedding_model','embedding','record_kind','created_at_state'}) do
   if (previous[k] or '') ~= (incoming[k] or '') then same = false end
 end
+-- An explicit known timestamp from an archive is content, not an ordinary
+-- old-client update: a replay must not silently keep a different stored date.
+if explicitKnown and (previous.created_at or '') ~= (incoming.created_at or '') then same = false end
 if same and active then
   -- Repair membership and queue projection without replacing the content or
   -- certifying an earlier write whose completion was unknown.
@@ -145,7 +160,12 @@ if #old > 0 then
       break
     end
   end
-  incoming.created_at = previous.created_at or incoming.created_at
+  -- Preserve the original creation time on updates, but never attach a known
+  -- previous time to an explicit unknown, and never overwrite an explicit
+  -- known timestamp supplied by an import.
+  if incoming.created_at_state ~= 'unknown' and not explicitKnown then
+    incoming.created_at = previous.created_at or incoming.created_at
+  end
 end
 incoming.revision = tostring(revision + 1)
 local data = {}
@@ -208,18 +228,31 @@ end
 return 'unconfirmed'
 `)
 
+// displayCreatedAt returns a JSON date-time for API rows. Legacy Redis data may
+// store Unix seconds; normalize those without changing an explicit unknown.
+func displayCreatedAt(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if t, ok := parseCreatedAt(raw); ok {
+		return t.UTC().Format(time.RFC3339Nano)
+	}
+	return raw
+}
+
 type memoryRecord struct {
-	ID           string          `json:"id"`
-	Revision     int64           `json:"revision"`
-	Status       string          `json:"status"`
-	Text         string          `json:"text"`
-	AgentID      string          `json:"agent_id,omitempty"`
-	Tags         []string        `json:"tags"`
-	Metadata     json.RawMessage `json:"metadata"`
-	Namespace    string          `json:"namespace"`
-	CreatedAt    string          `json:"created_at"`
-	UpdatedAt    string          `json:"updated_at"`
-	ChangeReason string          `json:"change_reason,omitempty"`
+	ID             string          `json:"id"`
+	Revision       int64           `json:"revision"`
+	Status         string          `json:"status"`
+	Text           string          `json:"text"`
+	AgentID        string          `json:"agent_id,omitempty"`
+	Tags           []string        `json:"tags"`
+	Metadata       json.RawMessage `json:"metadata"`
+	Namespace      string          `json:"namespace"`
+	CreatedAt      string          `json:"created_at,omitempty"`
+	CreatedAtState string          `json:"created_at_state,omitempty"`
+	UpdatedAt      string          `json:"updated_at"`
+	ChangeReason   string          `json:"change_reason,omitempty"`
 }
 
 func memoryRecordFromFields(id, status string, fields map[string]string) memoryRecord {
@@ -241,7 +274,7 @@ func memoryRecordFromFields(id, status string, fields map[string]string) memoryR
 	if namespace == "" {
 		namespace = "notes"
 	}
-	return memoryRecord{ID: id, Revision: revision, Status: status, Text: vaultRecordText(fields, metadata), AgentID: fields["agent_id"], Tags: parseTags(fields["tags"]), Metadata: meta, Namespace: namespace, CreatedAt: fields["created_at"], UpdatedAt: updated, ChangeReason: fields["change_reason"]}
+	return memoryRecord{ID: id, Revision: revision, Status: status, Text: vaultRecordText(fields, metadata), AgentID: fields["agent_id"], Tags: parseTags(fields["tags"]), Metadata: meta, Namespace: namespace, CreatedAt: displayCreatedAt(fields["created_at"]), CreatedAtState: fields["created_at_state"], UpdatedAt: updated, ChangeReason: fields["change_reason"]}
 }
 
 // One Redis operation prevents a move/delete between active and vault reads.
