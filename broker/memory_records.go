@@ -135,6 +135,9 @@ local same = #old > 0
 for _, k in ipairs({'text','agent_id','tags','metadata','namespace','embedding_model','embedding','record_kind','created_at_state'}) do
   if (previous[k] or '') ~= (incoming[k] or '') then same = false end
 end
+-- An explicit known timestamp from an archive is content, not an ordinary
+-- old-client update: a replay must not silently keep a different stored date.
+if explicitKnown and (previous.created_at or '') ~= (incoming.created_at or '') then same = false end
 if same and active then
   -- Repair membership and queue projection without replacing the content or
   -- certifying an earlier write whose completion was unknown.

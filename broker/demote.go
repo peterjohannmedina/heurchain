@@ -147,7 +147,15 @@ func scanActivations(ctx context.Context, rdb *redis.Client, tenantID string, li
 					return h, scanned, fmt.Errorf("active record %s has missing or unreadable fields", id)
 				}
 				if asString(vals[3]) == "unknown" {
-					continue // explicit unknown age is never demoted
+					// Unknown-age records are excluded from the candidate heap,
+					// but they still count as validated for the complete-scan
+					// guard; otherwise one unknown record stalls every ranked
+					// sweep. They must still carry a readable embedding.
+					if !hasEmbedding[i].Val() {
+						return h, scanned, fmt.Errorf("active record %s has missing or unreadable fields", id)
+					}
+					scanned++
+					continue
 				}
 				createdAt, ok := parseCreatedAt(asString(vals[0]))
 				if !ok || !hasEmbedding[i].Val() {

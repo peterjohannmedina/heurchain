@@ -36,7 +36,14 @@ func semanticMember(tenant, id string) string {
 // Include the write revision but do not rely on it alone: a rolled-back legacy
 // binary can replace source fields without changing the newer revision field.
 func semanticRevision(data map[string]string) string {
-	b, _ := json.Marshal([]string{data["index_revision"], data["revision"], data["embedding"], data["embedding_model"], data["agent_id"], data["tags"], data["text"], data["metadata"], data["created_at"], data["created_at_state"]})
+	fields := []string{data["index_revision"], data["revision"], data["embedding"], data["embedding_model"], data["agent_id"], data["tags"], data["text"], data["metadata"], data["created_at"]}
+	// Keep the pre-created_at_state hash for known records so an upgrade does
+	// not invalidate existing Qdrant points. Only records that actually carry
+	// the new state get a new hash input.
+	if data["created_at_state"] != "" {
+		fields = append(fields, data["created_at_state"])
+	}
+	b, _ := json.Marshal(fields)
 	return fmt.Sprintf("%x", sha256.Sum256(b))
 }
 

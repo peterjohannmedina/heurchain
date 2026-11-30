@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
+	"net/http"
 	"reflect"
 	"strings"
 	"testing"
@@ -357,5 +360,195 @@ func TestVaultOldClientStoreExportRestoreKeepsKnownTime(t *testing.T) {
 	if restored := f.s.rdb.HGetAll(ctx, vecKey("t2", id)).Val(); restored["text"] != body ||
 		restored["created_at"] != createdAt || restored["created_at_state"] != "" {
 		t.Fatalf("old-client restored fields = %+v", restored)
+	}
+}
+
+// The semantic-index hash must remain byte-identical for records that do not
+// carry the new state, or an upgrade would invalidate every existing Qdrant
+// point until the background worker reindexed it.
+func TestSemanticRevisionKeepsLegacyHashForKnownRecords(t *testing.T) {
+	data := map[string]string{
+		"index_revision": "ir", "revision": "3", "embedding": "[1,0]",
+		"embedding_model": "fixture", "agent_id": "agent-1", "tags": `["fact"]`,
+		"text": "known body", "metadata": `{"k":"v"}`, "created_at": "2024-01-01T00:00:00Z",
+	}
+	legacy := []string{
+		data["index_revision"], data["revision"], data["embedding"], data["embedding_model"],
+		data["agent_id"], data["tags"], data["text"], data["metadata"], data["created_at"],
+	}
+	raw, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := fmt.Sprintf("%x", sha256.Sum256(raw))
+	if got := semanticRevision(data); got != want {
+		t.Fatalf("legacy semantic hash = %s, want %s", got, want)
+	}
+	data["created_at_state"] = "unknown"
+	if got := semanticRevision(data); got == want {
+		t.Fatal("unknown state did not change the semantic hash")
+	}
+}
+
+// Ranked demotion requires a complete scan. An unknown-age record is valid but
+// ineligible; it must count toward scan completeness without entering the heap.
+func TestScanActivationsCountsUnknownTimeRecord(t *testing.T) {
+	ctx := context.Background()
+	rdb := newTestRedis(t)
+	if err := storeVec(ctx, rdb, "t1", storedVector{
+		ID: "known", Text: "known body", Embedding: []float32{1, 0},
+		Metadata: json.RawMessage(`{}`), CreatedAt: "2024-01-01T00:00:00Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := storeVec(ctx, rdb, "t1", storedVector{
+		ID: "unknown", Text: "unknown body", Embedding: []float32{1, 0},
+		Metadata: json.RawMessage(`{}`), CreatedAtState: "unknown",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h, scanned, err := scanActivations(ctx, rdb, "t1", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scanned != 2 {
+		t.Fatalf("scanned = %d, want 2 (including the unknown-age record)", scanned)
+	}
+	if h.Len() != 1 || h[0].docID != "known" {
+		t.Fatalf("candidate heap = %+v, want only known", h)
+	}
+}
+
+// A retry after the 202 index-failure response must repair the projection even
+// though the record is already active. It must not rewrite history or charge
+// the corpus a second time.
+func TestVaultImportRetryRepairsIndexWhileMembershipPresent(t *testing.T) {
+	f := newRecallFixture(t)
+	ctx := context.Background()
+	const tenant, id = "t1", "active-index-repair"
+	doc := unknownTestDoc(vaultMarkdownDoc{
+		ID: id, AgentID: "agent-1", CreatedAtState: "unknown",
+		Tags: []string{"synthetic"}, Text: "active index repair body",
+	})
+	archive := map[string]string{"active.md": doc}
+
+	f.fail.Store(true)
+	status, first := importArchiveRaw(t, f.s, tenant, archive)
+	if status != http.StatusAccepted || first["stored"] != float64(1) ||
+		first["imported"] != float64(0) || first["index_failed"] != float64(1) {
+		t.Fatalf("first import status=%d response=%v", status, first)
+	}
+	if !f.s.rdb.SIsMember(ctx, vecSetKey(tenant), id).Val() {
+		t.Fatal("first import did not leave the record active")
+	}
+	historyBefore := f.s.rdb.LRange(ctx, memoryVersionsKey(tenant, id), 0, -1).Val()
+	var usageBefore int
+	if err := f.s.db.QueryRow(`SELECT COALESCE(SUM(vectors_stored),0) FROM usage_events WHERE tenant_id=? AND event_type='store'`, tenant).Scan(&usageBefore); err != nil {
+		t.Fatal(err)
+	}
+
+	f.fail.Store(false)
+	status2, second := importArchiveRaw(t, f.s, tenant, archive)
+	if status2 != http.StatusOK || second["stored"] != float64(0) ||
+		second["imported"] != float64(0) || second["skipped"] != float64(1) ||
+		second["repaired"] != float64(1) || second["index_failed"] != float64(0) {
+		t.Fatalf("retry import status=%d response=%v", status2, second)
+	}
+	if got := f.s.rdb.LRange(ctx, memoryVersionsKey(tenant, id), 0, -1).Val(); !reflect.DeepEqual(got, historyBefore) {
+		t.Fatalf("retry changed history: before=%v after=%v", historyBefore, got)
+	}
+	var usageAfter int
+	if err := f.s.db.QueryRow(`SELECT COALESCE(SUM(vectors_stored),0) FROM usage_events WHERE tenant_id=? AND event_type='store'`, tenant).Scan(&usageAfter); err != nil {
+		t.Fatal(err)
+	}
+	if usageAfter != usageBefore {
+		t.Fatalf("retry charged %d vectors, want unchanged %d", usageAfter, usageBefore)
+	}
+	f.mu.Lock()
+	projected := false
+	for _, point := range f.points {
+		if point.Payload["source_id"] == id {
+			projected = true
+		}
+	}
+	f.mu.Unlock()
+	if !projected {
+		t.Fatal("retry did not project the Qdrant point")
+	}
+}
+
+// A legacy Redis record with no created_at must export as explicitly unknown;
+// otherwise the broker's own backup fails the next import preflight.
+func TestVaultExportLegacyMissingTimestampIsRestorable(t *testing.T) {
+	f := newRecallFixture(t)
+	ctx := context.Background()
+	const tenant, id = "t1", "legacy-no-time"
+	const body = "legacy record with no creation time"
+	if err := f.s.rdb.HSet(ctx, vecKey(tenant, id), map[string]interface{}{
+		"text": body, "metadata": `{}`, "embedding": "[1,0]",
+	}).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.rdb.SAdd(ctx, vecSetKey(tenant), id).Err(); err != nil {
+		t.Fatal(err)
+	}
+	files := exportVault(t, f.s, tenant)
+	rec := parseExportedEntry(t, id+".md", files[id+".md"])
+	if rec.ID != id || rec.Text != body || rec.CreatedAt != "" || rec.CreatedAtState != "unknown" {
+		t.Fatalf("legacy export = %+v", rec)
+	}
+	header, _ := vaultManifestOf(t, files)
+	if header.UnknownCreatedAt != 1 {
+		t.Fatalf("manifest unknown count = %d, want 1", header.UnknownCreatedAt)
+	}
+	addRecallTenant(t, f, "t2")
+	status, resp := importArchiveRaw(t, f.s, "t2", retenantArchive(files, tenant, "t2"))
+	if status != http.StatusOK || resp["stored"] != float64(1) || resp["failed"] != float64(0) {
+		t.Fatalf("legacy restore status=%d response=%v", status, resp)
+	}
+	restored := f.s.rdb.HGetAll(ctx, vecKey("t2", id)).Val()
+	if restored["text"] != body || restored["created_at"] != "" || restored["created_at_state"] != "unknown" {
+		t.Fatalf("legacy restored fields = %+v", restored)
+	}
+}
+
+// An explicit known archive timestamp is content: a replay with a different
+// date must update it, while ordinary /store replay keeps preserving the
+// original date.
+func TestVaultExplicitKnownTimestampUpdatesKnownReplay(t *testing.T) {
+	ctx := context.Background()
+	rdb := newTestRedis(t)
+	const id = "known-replay"
+	store := func(createdAt string, state string) {
+		t.Helper()
+		if err := storeVec(ctx, rdb, "t1", storedVector{
+			ID: id, Text: "same body", Embedding: []float32{1, 0},
+			Metadata: json.RawMessage(`{}`), CreatedAt: createdAt, CreatedAtState: state,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store("2024-01-01T00:00:00Z", "")
+	store("2025-02-02T00:00:00Z", "known")
+	fields := rdb.HGetAll(ctx, vecKey("t1", id)).Val()
+	if fields["created_at"] != "2025-02-02T00:00:00Z" || fields["revision"] != "2" {
+		t.Fatalf("updated known record = %+v", fields)
+	}
+	if n := rdb.LLen(ctx, memoryVersionsKey("t1", id)).Val(); n != 1 {
+		t.Fatalf("history entries = %d, want 1", n)
+	}
+}
+
+// The restore record cap is configurable so a broker export larger than the
+// default can be restored by an operator who raises the limit.
+func TestVaultImportUsesConfiguredRecordLimit(t *testing.T) {
+	f := newRecallFixture(t)
+	f.s.config.Server.VaultImportRecordLimit = 1
+	entry := func(id string) string {
+		return unknownTestDoc(vaultMarkdownDoc{ID: id, CreatedAt: "2024-01-01T00:00:00Z", Text: "body " + id})
+	}
+	status, resp := importArchiveRaw(t, f.s, "t1", map[string]string{"a.md": entry("a"), "b.md": entry("b")})
+	if status != http.StatusRequestEntityTooLarge || resp["limit_reached"] != true {
+		t.Fatalf("status=%d response=%v", status, resp)
 	}
 }

@@ -441,12 +441,19 @@ func writeVaultEntry(zw *zip.Writer, tenantID, id, name, status string, data map
 		prettyMeta = []byte("{}")
 	}
 
+	createdAtState := data["created_at_state"]
+	if createdAtState == "" && data["created_at"] == "" {
+		// Legacy records written before created_at existed have no stored
+		// time. Export them explicitly unknown so the same broker can restore
+		// its own backup instead of rejecting an ambiguous empty timestamp.
+		createdAtState = "unknown"
+	}
 	doc := vaultMarkdownDoc{
 		ID:             id,
 		Tenant:         tenantID,
 		AgentID:        agentID,
 		CreatedAt:      data["created_at"],
-		CreatedAtState: data["created_at_state"],
+		CreatedAtState: createdAtState,
 		UpdatedAt:      data["updated_at"],
 		Namespace:      data["namespace"],
 		Revision:       data["revision"],
@@ -479,7 +486,7 @@ func writeVaultEntry(zw *zip.Writer, tenantID, id, name, status string, data map
 		Status:         status,
 		Revision:       revision,
 		UpdatedAt:      data["updated_at"],
-		CreatedAtState: data["created_at_state"],
+		CreatedAtState: createdAtState,
 		TextBytes:      len(textContent),
 		TextSHA256:     sha256Hex(textContent),
 		FileSHA256:     sha256Hex(mdContent),
@@ -1301,6 +1308,10 @@ func (s *Server) importVault(w http.ResponseWriter, r *http.Request, store func(
 	// Preflight pass: parse and validate every Markdown entry before writing a
 	// byte. Invalid input therefore changes neither Redis nor SQLite. The pass
 	// discards parsed records, so memory stays bounded; the write pass reparses.
+	limit := vaultImportRecordLimit
+	if s.config != nil && s.config.Server.VaultImportRecordLimit > 0 {
+		limit = s.config.Server.VaultImportRecordLimit
+	}
 	checked, invalid := 0, 0
 	firstErr := ""
 	limitReached := false
@@ -1313,7 +1324,7 @@ func (s *Server) importVault(w http.ResponseWriter, r *http.Request, store func(
 			continue
 		}
 		checked++
-		if checked > vaultImportRecordLimit {
+		if checked > limit {
 			limitReached = true
 			if firstErr == "" {
 				firstErr = "archive exceeds the import record limit"
@@ -1423,6 +1434,23 @@ func (s *Server) importVault(w http.ResponseWriter, r *http.Request, store func(
 			continue
 		}
 		if exists {
+			// A retry after an index outage must retry the projection even
+			// though the record is already active. This repairs without
+			// rewriting the record, adding history, or charging again.
+			fields, ferr := s.rdb.HGetAll(ctx, vecKey(tenantID, rec.ID)).Result()
+			if ferr != nil {
+				log.Printf("vault import active-record read failed tenant=%s id=%s: %v", tenantID, rec.ID, ferr)
+				failed++
+				continue
+			}
+			if fields["indexed_revision"] != semanticRevision(fields) {
+				if ierr := reindexActiveDoc(ctx, s.rdb, tenantID, rec.ID); ierr != nil {
+					log.Printf("vault import active-record reindex failed tenant=%s id=%s: %v", tenantID, rec.ID, ierr)
+					indexFailed++
+				} else {
+					repaired++
+				}
+			}
 			skipped++
 			continue
 		}
