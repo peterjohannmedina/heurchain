@@ -37,7 +37,7 @@ type searchResult struct {
 	Tags           []string        `json:"tags,omitempty"`
 	Metadata       json.RawMessage `json:"metadata"`
 	Text           string          `json:"text,omitempty"`
-	CreatedAt      string          `json:"created_at"`
+	CreatedAt      string          `json:"created_at,omitempty"`
 	CreatedAtState string          `json:"created_at_state,omitempty"`
 }
 

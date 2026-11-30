@@ -212,7 +212,7 @@ type agentMemoryItem struct {
 	Text           string                 `json:"text"`
 	Tags           []string               `json:"tags,omitempty"`
 	Metadata       map[string]interface{} `json:"metadata,omitempty"`
-	CreatedAt      string                 `json:"created_at"`
+	CreatedAt      string                 `json:"created_at,omitempty"`
 	CreatedAtState string                 `json:"created_at_state,omitempty"`
 }
 

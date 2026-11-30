@@ -237,7 +237,7 @@ type memoryRecord struct {
 	Tags           []string        `json:"tags"`
 	Metadata       json.RawMessage `json:"metadata"`
 	Namespace      string          `json:"namespace"`
-	CreatedAt      string          `json:"created_at"`
+	CreatedAt      string          `json:"created_at,omitempty"`
 	CreatedAtState string          `json:"created_at_state,omitempty"`
 	UpdatedAt      string          `json:"updated_at"`
 	ChangeReason   string          `json:"change_reason,omitempty"`

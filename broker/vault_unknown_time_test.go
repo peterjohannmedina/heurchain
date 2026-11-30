@@ -29,7 +29,7 @@ func TestVaultMarkdownUnknownTimeRoundTrip(t *testing.T) {
 	if rec.Text != "unknown original body" {
 		t.Fatalf("text = %q", rec.Text)
 	}
-	createdAt, state, ok := importedCreatedAt(rec)
+	createdAt, state, ok := importedCreatedAt(rec, false)
 	if !ok || createdAt != "" || state != "unknown" {
 		t.Fatalf("importedCreatedAt = %q %q %t", createdAt, state, ok)
 	}
@@ -114,6 +114,17 @@ func TestVaultImportPreservesUnknownTimeBodyAndManifest(t *testing.T) {
 	if !found {
 		t.Fatalf("unknown record not returned by search: %+v", hits)
 	}
+	raw := f.call(t, "/search", map[string]interface{}{"text": "unknown original body"})
+	if raw.Code != http.StatusOK {
+		t.Fatalf("raw search status = %d: %s", raw.Code, raw.Body.String())
+	}
+	body := raw.Body.String()
+	if strings.Contains(body, `"created_at":""`) {
+		t.Fatalf("unknown search result emitted an empty date-time: %s", body)
+	}
+	if !strings.Contains(body, `"created_at_state":"unknown"`) {
+		t.Fatalf("unknown search result omitted created_at_state: %s", body)
+	}
 }
 
 func TestVaultImportAmbiguousEmptyTimeWritesNothing(t *testing.T) {
@@ -122,6 +133,8 @@ func TestVaultImportAmbiguousEmptyTimeWritesNothing(t *testing.T) {
 	status, resp := importArchiveRaw(t, f.s, "t1", map[string]string{
 		"good.md":      unknownTestDoc(vaultMarkdownDoc{ID: "good", CreatedAt: "2026-01-02T03:04:05Z", Text: "valid"}),
 		"ambiguous.md": unknownTestDoc(vaultMarkdownDoc{ID: "ambiguous", CreatedAt: "", CreatedAtState: "", Text: "ambiguous"}),
+		// A new manifest signals that missing state is not the legacy case.
+		"manifest.json": `{"format":"heurchain-vault-export","format_version":2,"unknown_created_at":0,"count":2,"records":[]}`,
 	})
 	if status != http.StatusBadRequest {
 		t.Fatalf("status = %d: %v", status, resp)
@@ -180,6 +193,13 @@ func TestVaultImportIndexFailureIsNotImportedSuccess(t *testing.T) {
 	}
 	if v, _ := f.s.rdb.HGet(ctx, vecKey("t1", "doc"), "text").Result(); v != "stored but not indexed" {
 		t.Fatalf("stored text = %q", v)
+	}
+	var success int
+	if err := f.s.db.QueryRow(`SELECT success FROM audit_log WHERE tenant_id='t1' AND action='vault.import'`).Scan(&success); err != nil {
+		t.Fatal(err)
+	}
+	if success != 0 {
+		t.Fatalf("incomplete import audit success=%d, want 0", success)
 	}
 }
 
@@ -299,5 +319,21 @@ func TestVaultImportRepeatRepairsIndexWithoutDuplicateHistoryOrCharge(t *testing
 		third["imported"] != float64(0) || third["skipped"] != float64(1) ||
 		third["repaired"] != float64(0) || third["index_failed"] != float64(0) {
 		t.Fatalf("benign repeat status=%d response=%v", status3, third)
+	}
+}
+
+// A pre-state broker backup has no manifest field and no created_at for old
+// records. It must restore as explicit unknown rather than fail the archive.
+func TestVaultLegacyArchiveEmptyTimeRestoresAsUnknown(t *testing.T) {
+	f := newRecallFixture(t)
+	ctx := context.Background()
+	doc := unknownTestDoc(vaultMarkdownDoc{ID: "legacy-empty", CreatedAt: "", CreatedAtState: "", Text: "legacy empty time"})
+	status, resp := importArchiveRaw(t, f.s, "t1", map[string]string{"legacy.md": doc})
+	if status != 200 || resp["stored"] != float64(1) || resp["failed"] != float64(0) {
+		t.Fatalf("legacy import status=%d response=%v", status, resp)
+	}
+	fields := f.s.rdb.HGetAll(ctx, vecKey("t1", "legacy-empty")).Val()
+	if fields["created_at"] != "" || fields["created_at_state"] != "unknown" || fields["text"] != "legacy empty time" {
+		t.Fatalf("legacy restored fields = %+v", fields)
 	}
 }

@@ -64,7 +64,7 @@ type manifestRecentItem struct {
 	ID             string   `json:"id"`
 	AgentID        string   `json:"agent_id,omitempty"`
 	Tags           []string `json:"tags,omitempty"`
-	CreatedAt      string   `json:"created_at"`
+	CreatedAt      string   `json:"created_at,omitempty"`
 	CreatedAtState string   `json:"created_at_state,omitempty"`
 }
 

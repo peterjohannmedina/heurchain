@@ -552,3 +552,39 @@ func TestVaultImportUsesConfiguredRecordLimit(t *testing.T) {
 		t.Fatalf("status=%d response=%v", status, resp)
 	}
 }
+
+// A stale active-set membership without a hash must not be reported as a
+// repaired record; the archive content must be restored.
+func TestVaultImportRestoresDanglingActiveMembership(t *testing.T) {
+	f := newRecallFixture(t)
+	ctx := context.Background()
+	const tenant, id = "t1", "dangling-member"
+	if err := f.s.rdb.SAdd(ctx, vecSetKey(tenant), id).Err(); err != nil {
+		t.Fatal(err)
+	}
+	status, resp := importArchiveRaw(t, f.s, tenant, map[string]string{
+		"dangling.md": unknownTestDoc(vaultMarkdownDoc{
+			ID: id, CreatedAt: "2024-01-01T00:00:00Z", Text: "restored despite dangling membership",
+		}),
+	})
+	if status != http.StatusOK || resp["stored"] != float64(1) || resp["imported"] != float64(1) ||
+		resp["skipped"] != float64(0) || resp["repaired"] != float64(0) {
+		t.Fatalf("status=%d response=%v", status, resp)
+	}
+	fields := f.s.rdb.HGetAll(ctx, vecKey(tenant, id)).Val()
+	if fields["text"] != "restored despite dangling membership" {
+		t.Fatalf("restored fields = %+v", fields)
+	}
+}
+
+// A broker-generated empty backup is valid and restores as a no-op.
+func TestVaultEmptyArchiveRestoresAsNoOp(t *testing.T) {
+	f := newRecallFixture(t)
+	status, resp := importArchiveRaw(t, f.s, "t1", map[string]string{
+		"manifest.json": `{"format":"heurchain-vault-export","format_version":2,"count":0,"unknown_created_at":0,"records":[]}`,
+	})
+	if status != http.StatusOK || resp["stored"] != float64(0) || resp["imported"] != float64(0) ||
+		resp["failed"] != float64(0) {
+		t.Fatalf("empty archive status=%d response=%v", status, resp)
+	}
+}
