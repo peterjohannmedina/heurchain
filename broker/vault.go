@@ -1074,22 +1074,48 @@ func writeJSONStatus(w http.ResponseWriter, status int, payload interface{}) {
 
 // normalizeKnownCreatedAt accepts the timestamp shapes the archive has carried
 // without ever falling back to import time. It returns false when the value is
-// not a real timestamp.
+// not a real timestamp; the import preflight rejects such a record instead of
+// inventing a creation time for it.
+//
+// Known instants keep nanosecond precision: truncating to whole seconds would
+// reorder records created within one second and change the archive's value on
+// a backup round trip. Zone-less values keep the historical UTC reading.
 func normalizeKnownCreatedAt(raw string) (string, bool) {
-	if t, ok := parseCreatedAt(raw); ok {
-		return t.UTC().Format(time.RFC3339), true
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", false
 	}
-	for _, layout := range []string{
-		time.RFC3339Nano,
-		"2006-01-02T15:04:05",
-		"2006-01-02 15:04:05",
-		"2006-01-02",
-	} {
-		if t, err := time.Parse(layout, raw); err == nil {
-			return t.UTC().Format(time.RFC3339), true
+	// RFC3339 permits a lowercase t/z; time.Parse expects the uppercase form.
+	iso := strings.NewReplacer("t", "T", "z", "Z").Replace(raw)
+	parsed, ok := parseCreatedAt(iso)
+	if !ok {
+		for _, layout := range []string{
+			"2006-01-02T15:04:05",
+			"2006-01-02 15:04:05",
+			"2006-01-02",
+		} {
+			if t, err := time.Parse(layout, iso); err == nil {
+				parsed, ok = t, true
+				break
+			}
 		}
 	}
-	return "", false
+	if !ok {
+		return "", false
+	}
+	return formatCreatedAtInstant(parsed)
+}
+
+// formatCreatedAtInstant renders a creation instant in the stored form. Large
+// legacy Unix second counts and offset rollover can produce a UTC year that
+// RFC3339 cannot represent (before 0001 or after 9999); those are malformed,
+// not dates to store.
+func formatCreatedAtInstant(t time.Time) (string, bool) {
+	t = t.UTC()
+	if t.Year() < 1 || t.Year() > 9999 {
+		return "", false
+	}
+	return t.Format(time.RFC3339Nano), true
 }
 
 // importedCreatedAt returns the stored created_at and its explicit state. An
@@ -1158,7 +1184,7 @@ func validateVaultImportRecord(rec vaultRecord, tenantID string, seen map[string
 			return fmt.Errorf("missing created_at; use created_at_state: unknown explicitly")
 		}
 		if _, ok := normalizeKnownCreatedAt(rec.CreatedAt); !ok {
-			return fmt.Errorf("unparseable created_at %q", rec.CreatedAt)
+			return fmt.Errorf("unparseable or out-of-range created_at %q", rec.CreatedAt)
 		}
 	default:
 		return fmt.Errorf("unsupported created_at_state %q", rec.CreatedAtState)

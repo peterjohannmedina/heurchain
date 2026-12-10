@@ -240,6 +240,26 @@ func parseCreatedAt(s string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
+// compareMemoryCreatedAt orders stored creation timestamps by instant. Whole
+// seconds, fractions of different widths, offsets and legacy Unix seconds do
+// not compare correctly as strings. Unknown or unparseable values precede
+// every known date in ascending order and compare equal to each other, so
+// callers break ties on the record ID.
+func compareMemoryCreatedAt(left, right string) int {
+	a, aKnown := parseCreatedAt(left)
+	b, bKnown := parseCreatedAt(right)
+	switch {
+	case aKnown && bKnown:
+		return a.Compare(b)
+	case aKnown:
+		return 1
+	case bKnown:
+		return -1
+	default:
+		return 0
+	}
+}
+
 // consolidateTenantRanked demotes the lowest-activation DemoteFraction of a
 // tenant's corpus. Returns the number demoted.
 //

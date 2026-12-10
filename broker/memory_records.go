@@ -164,7 +164,15 @@ if #old > 0 then
   -- previous time to an explicit unknown, and never overwrite an explicit
   -- known timestamp supplied by an import.
   if incoming.created_at_state ~= 'unknown' and not explicitKnown then
-    incoming.created_at = previous.created_at or incoming.created_at
+    if (previous.created_at or '') == '' then
+      -- A legacy record written before created_at existed has no creation
+      -- time. An update must not date it at the write time; record the
+      -- unknown explicitly, as export already treats it.
+      incoming.created_at = ''
+      incoming.created_at_state = 'unknown'
+    else
+      incoming.created_at = previous.created_at
+    end
   end
 end
 incoming.revision = tostring(revision + 1)
@@ -235,7 +243,9 @@ func displayCreatedAt(raw string) string {
 		return ""
 	}
 	if t, ok := parseCreatedAt(raw); ok {
-		return t.UTC().Format(time.RFC3339Nano)
+		if formatted, ok := formatCreatedAtInstant(t); ok {
+			return formatted
+		}
 	}
 	return raw
 }
