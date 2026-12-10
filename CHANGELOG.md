@@ -62,10 +62,13 @@ initial self-hosted broker is `v0.6.1`. npm packages use `npm-v*` tags.
 
 - Vault archives may carry `created_at_state: unknown` when the original creation time is
   unavailable. Import, storage, export, manifest, search and agent context preserve that
-  state instead of substituting import time; old-client `/store` updates keep it. Known
-  timestamps and version-1 archives continue to import as before; pre-state backups with blank
-  timestamps restore as unknown, and an empty broker backup is a no-op. The restore record cap
-  is configurable with `server.vault_import_record_limit` (default 100000).
+  state instead of substituting import time; old-client `/store` updates keep it. Version-1
+  archives continue to import as before; pre-state backups with blank timestamps restore as
+  unknown, and an empty broker backup is a no-op. The restore record cap is configurable with
+  `server.vault_import_record_limit` (default 100000).
+- Known archive timestamps keep sub-second precision. A `created_at` whose UTC year falls
+  outside 0001-9999 is rejected at preflight and nothing is written. An ordinary update of a
+  record that has no creation time records it as unknown instead of stamping the update time.
 - Prebuilt multi-arch broker images (linux/amd64, linux/arm64) on
   `ghcr.io/peterjohannmedina/heurchain-broker`; `docker compose up -d` pulls them and builds
   only as a fallback. The Dockerfile cross-compiles instead of emulating.
