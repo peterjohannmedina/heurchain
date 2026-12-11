@@ -127,11 +127,11 @@ func scanActivations(ctx context.Context, rdb *redis.Client, tenantID string, li
 			cmds := make([]*redis.SliceCmd, len(ids))
 			hasEmbedding := make([]*redis.BoolCmd, len(ids))
 			for i, id := range ids {
-				// Only the four fields activation needs — HGetAll would pull
+				// Only the three fields activation needs — HGetAll would pull
 				// the embedding (~9.5 KB each) for every document in the
 				// corpus. HMGet returns positional values, nil when absent.
 				key := vecKey(tenantID, id)
-				cmds[i] = pipe.HMGet(ctx, key, "created_at", "access_count", "namespace", "created_at_state")
+				cmds[i] = pipe.HMGet(ctx, key, "created_at", "access_count", "namespace")
 				hasEmbedding[i] = pipe.HExists(ctx, key, "embedding")
 			}
 			if _, err := pipe.Exec(ctx); err != nil {
@@ -143,20 +143,12 @@ func scanActivations(ctx context.Context, rdb *redis.Client, tenantID string, li
 					continue
 				}
 				vals := cmds[i].Val()
-				if len(vals) < 4 {
-					return h, scanned, fmt.Errorf("active record %s has missing or unreadable fields", id)
-				}
-				if asString(vals[3]) == "unknown" {
-					// Unknown-age records are excluded from the candidate heap,
-					// but they still count as validated for the complete-scan
-					// guard; otherwise one unknown record stalls every ranked
-					// sweep. They must still carry a readable embedding.
-					if !hasEmbedding[i].Val() {
-						return h, scanned, fmt.Errorf("active record %s has missing or unreadable fields", id)
-					}
-					scanned++
-					continue
-				}
+				// A record with no readable created_at, including one stored
+				// with created_at_state: unknown, fails the scan and the
+				// tenant's ranked sweep is skipped. How undated records should
+				// take part in the relative cut is not decided yet; exempting
+				// them while the cut is still sized over the whole active set
+				// would push the entire cut onto the dated records.
 				createdAt, ok := parseCreatedAt(asString(vals[0]))
 				if !ok || !hasEmbedding[i].Val() {
 					return h, scanned, fmt.Errorf("active record %s has missing or unreadable fields", id)
@@ -238,6 +230,26 @@ func parseCreatedAt(s string) (time.Time, bool) {
 		return time.Unix(unix, 0), true
 	}
 	return time.Time{}, false
+}
+
+// compareMemoryCreatedAt orders stored creation timestamps by instant. Whole
+// seconds, fractions of different widths, offsets and legacy Unix seconds do
+// not compare correctly as strings. Unknown or unparseable values precede
+// every known date in ascending order and compare equal to each other, so
+// callers break ties on the record ID.
+func compareMemoryCreatedAt(left, right string) int {
+	a, aKnown := parseCreatedAt(left)
+	b, bKnown := parseCreatedAt(right)
+	switch {
+	case aKnown && bKnown:
+		return a.Compare(b)
+	case aKnown:
+		return 1
+	case bKnown:
+		return -1
+	default:
+		return 0
+	}
 }
 
 // consolidateTenantRanked demotes the lowest-activation DemoteFraction of a

@@ -68,6 +68,17 @@ type manifestRecentItem struct {
 	CreatedAtState string   `json:"created_at_state,omitempty"`
 }
 
+// sortManifestRecent orders by created_at instant, newest first, with unknown
+// dates last and ties broken by ID so the listing is deterministic.
+func sortManifestRecent(recent []manifestRecentItem) {
+	sort.Slice(recent, func(i, j int) bool {
+		if cmp := compareMemoryCreatedAt(recent[i].CreatedAt, recent[j].CreatedAt); cmp != 0 {
+			return cmp > 0
+		}
+		return recent[i].ID < recent[j].ID
+	})
+}
+
 func (s *Server) handleMemoryManifest(w http.ResponseWriter, r *http.Request) {
 	if handleCORSPreflight(w, r) {
 		return
@@ -177,10 +188,7 @@ func buildManifest(ctx context.Context, rdb *redis.Client, tenantID string) (map
 		})
 	}
 
-	// Sort recent by created_at descending (RFC3339 strings sort lexicographically).
-	sort.Slice(recent, func(i, j int) bool {
-		return recent[i].CreatedAt > recent[j].CreatedAt
-	})
+	sortManifestRecent(recent)
 	if len(recent) > manifestRecentLimit {
 		recent = recent[:manifestRecentLimit]
 	}

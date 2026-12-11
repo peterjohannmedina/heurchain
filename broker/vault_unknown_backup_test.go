@@ -390,9 +390,11 @@ func TestSemanticRevisionKeepsLegacyHashForKnownRecords(t *testing.T) {
 	}
 }
 
-// Ranked demotion requires a complete scan. An unknown-age record is valid but
-// ineligible; it must count toward scan completeness without entering the heap.
-func TestScanActivationsCountsUnknownTimeRecord(t *testing.T) {
+// Ranked demotion requires a complete scan in which every active record has a
+// readable creation time. How undated records take part in the relative cut is
+// not decided, so an unknown-age record fails the scan exactly as a record with
+// no created_at always has, and the caller skips the tenant's ranked sweep.
+func TestScanActivationsRejectsUnknownTimeRecord(t *testing.T) {
 	ctx := context.Background()
 	rdb := newTestRedis(t)
 	if err := storeVec(ctx, rdb, "t1", storedVector{
@@ -407,15 +409,12 @@ func TestScanActivationsCountsUnknownTimeRecord(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	h, scanned, err := scanActivations(ctx, rdb, "t1", 10)
-	if err != nil {
-		t.Fatal(err)
+	_, scanned, err := scanActivations(ctx, rdb, "t1", 10)
+	if err == nil || !strings.Contains(err.Error(), "active record unknown has missing or unreadable fields") {
+		t.Fatalf("scan error = %v, want the unknown-age record rejected", err)
 	}
-	if scanned != 2 {
-		t.Fatalf("scanned = %d, want 2 (including the unknown-age record)", scanned)
-	}
-	if h.Len() != 1 || h[0].docID != "known" {
-		t.Fatalf("candidate heap = %+v, want only known", h)
+	if scanned >= 2 {
+		t.Fatalf("scanned = %d; the unknown-age record must not count as validated", scanned)
 	}
 }
 

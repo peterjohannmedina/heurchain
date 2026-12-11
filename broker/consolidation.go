@@ -208,7 +208,10 @@ func consolidateTenant(ctx context.Context, rdb *redis.Client, tenantID string) 
 			}
 
 			if data["created_at_state"] == "unknown" {
-				continue // explicit unknown age is never scored or vaulted
+				// Skipped here, like an empty created_at below: an unknown
+				// age cannot be scored against the threshold. How undated
+				// records should decay or demote is pending an owner decision.
+				continue
 			}
 			createdAtStr := data["created_at"]
 			if createdAtStr == "" {
