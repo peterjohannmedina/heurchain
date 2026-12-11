@@ -3,8 +3,11 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"testing"
+	"time"
 )
 
 // Known archive instants keep sub-second precision and lowercase RFC3339
@@ -207,5 +210,65 @@ func TestLegacyRecordUpdateDoesNotInventCreatedAt(t *testing.T) {
 	kf := rdb.HGetAll(ctx, vecKey(tenant, known)).Val()
 	if kf["text"] != "v2" || kf["created_at"] != "2020-05-06T07:08:09.5Z" || kf["created_at_state"] != "" {
 		t.Fatalf("known-time update fields = %+v", kf)
+	}
+}
+
+// A tenant holding both dated and undated active records must not have the
+// relative cut decided for it. With 3 dated and 7 undated records and a 0.3
+// fraction, exempting the undated records would vault all 3 dated ones. Until
+// undated demotion is decided, the ranked sweep skips the tenant instead, as
+// it does for any record without a readable creation time.
+func TestRankCutSkipsTenantWithUndatedRecords(t *testing.T) {
+	ctx := context.Background()
+	rdb := newTestRedis(t)
+	const tenant = "t1"
+	var ids []string
+	for i := 0; i < 3; i++ {
+		id := fmt.Sprintf("dated-%d", i)
+		ids = append(ids, id)
+		created := time.Now().UTC().Add(-time.Duration(i+1) * 24 * time.Hour).Format(time.RFC3339)
+		if err := storeVec(ctx, rdb, tenant, storedVector{
+			ID: id, Text: "dated body " + id, Embedding: []float32{1, 0},
+			Metadata: json.RawMessage(`{}`), CreatedAt: created,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 7; i++ {
+		id := fmt.Sprintf("undated-%d", i)
+		ids = append(ids, id)
+		if err := storeVec(ctx, rdb, tenant, storedVector{
+			ID: id, Text: "undated body " + id, Embedding: []float32{1, 0},
+			Metadata: json.RawMessage(`{}`), CreatedAtState: "unknown",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	orig := consolidationCfg
+	cp := *orig
+	cp.PromoteLive, cp.DemoteFraction, cp.DemoteFloor, cp.DemoteMinWorkingSet = true, 0.3, 1000, 0
+	consolidationCfg = &cp
+	t.Cleanup(func() { consolidationCfg = orig })
+
+	incomplete := consolidationMetrics.rankIncomplete.Load()
+	promotions := consolidationMetrics.promotions.Load()
+	n, err := consolidateTenantRanked(ctx, rdb, tenant)
+	if n != 0 || !errors.Is(err, errRankSweepSkipped) {
+		t.Fatalf("moved=%d error=%v; want the sweep skipped with nothing moved", n, err)
+	}
+	if got := consolidationMetrics.rankIncomplete.Load() - incomplete; got != 1 {
+		t.Errorf("rank_incomplete rose by %d, want 1", got)
+	}
+	if got := consolidationMetrics.promotions.Load() - promotions; got != 0 {
+		t.Errorf("promotions rose by %d, want 0", got)
+	}
+	if active := rdb.SCard(ctx, vecSetKey(tenant)).Val(); active != 10 {
+		t.Fatalf("active records = %d, want all 10", active)
+	}
+	for _, id := range ids {
+		if rdb.Exists(ctx, memoryVaultKey(tenant, id)).Val() != 0 || rdb.Exists(ctx, vecKey(tenant, id)).Val() != 1 {
+			t.Errorf("%s was moved out of the active set", id)
+		}
 	}
 }
