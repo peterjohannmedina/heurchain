@@ -1253,10 +1253,6 @@ func (s *Server) reconcileVaultWrite(ctx context.Context, tenantID string, sv st
 	return nil, nil
 }
 
-// inspectVaultManifest distinguishes an old archive from one written with the
-// unknown-time schema. Old manifests have no unknown_created_at key; new ones
-// always carry it, even when the count is zero. An invalid manifest is treated
-// as new/strict rather than silently enabling the legacy fallback.
 // skipJSONValue consumes one complete JSON value without retaining it.
 func skipJSONValue(dec *json.Decoder) error {
 	tok, err := dec.Token()
@@ -1288,6 +1284,10 @@ func skipJSONValue(dec *json.Decoder) error {
 	}
 }
 
+// inspectVaultManifest distinguishes an old archive from one written with the
+// unknown-time schema. Old manifests have no unknown_created_at key; new ones
+// always carry it, even when the count is zero. An invalid manifest is treated
+// as new/strict rather than silently enabling the legacy fallback.
 func inspectVaultManifest(zr *zip.Reader) (allowLegacyEmptyTime, validEmpty bool) {
 	allowLegacyEmptyTime = true
 	for _, f := range zr.File {
