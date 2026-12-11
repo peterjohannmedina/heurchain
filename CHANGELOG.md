@@ -71,7 +71,8 @@ initial self-hosted broker is `v0.6.1`. npm packages use `npm-v*` tags.
   record that has no creation time records it as unknown instead of stamping the update time.
 - Ranked demotion still skips a tenant whose active set holds a record with no readable
   creation time, including one marked unknown; how undated records should decay or demote
-  is not decided yet.
+  is not decided yet. Importing an unknown creation time over a stored record that already
+  has a known one keeps the known time.
 - Prebuilt multi-arch broker images (linux/amd64, linux/arm64) on
   `ghcr.io/peterjohannmedina/heurchain-broker`; `docker compose up -d` pulls them and builds
   only as a fallback. The Dockerfile cross-compiles instead of emulating.

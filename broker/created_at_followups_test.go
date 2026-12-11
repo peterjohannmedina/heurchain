@@ -272,3 +272,50 @@ func TestRankCutSkipsTenantWithUndatedRecords(t *testing.T) {
 		}
 	}
 }
+
+// Importing an archive entry that says its creation time is unknown must not
+// erase a known time the stored record already holds, whether it is active or
+// in the cold vault. (An active record with the same ID is skipped by the
+// importer before it reaches the store.)
+func TestVaultUnknownImportKeepsKnownTimeOfVaultedRecord(t *testing.T) {
+	f := newRecallFixture(t)
+	ctx := context.Background()
+	const tenant, id, known = "t1", "cold-known", "2020-01-01T00:00:00Z"
+	if err := storeVec(ctx, f.s.rdb, tenant, storedVector{
+		ID: id, Text: "cold body", Embedding: []float32{1, 0},
+		Metadata: json.RawMessage(`{}`), CreatedAt: known, CreatedAtState: "known",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	moved, err := moveActiveToVault(ctx, f.s.rdb, tenant, id)
+	if err != nil || !moved {
+		t.Fatalf("vault move moved=%v err=%v", moved, err)
+	}
+	if f.s.rdb.Exists(ctx, memoryVaultKey(tenant, id)).Val() != 1 {
+		t.Fatal("record is not in the cold vault")
+	}
+
+	status, resp := importArchiveRaw(t, f.s, tenant, map[string]string{
+		"cold-known.md": unknownTestDoc(vaultMarkdownDoc{
+			ID: id, AgentID: "agent-1", CreatedAtState: "unknown", Text: "cold body",
+		}),
+	})
+	if status != http.StatusOK {
+		t.Fatalf("import status = %d: %v", status, resp)
+	}
+
+	fields := f.s.rdb.HGetAll(ctx, vecKey(tenant, id)).Val()
+	if len(fields) == 0 {
+		fields = f.s.rdb.HGetAll(ctx, memoryVaultKey(tenant, id)).Val()
+	}
+	if len(fields) == 0 {
+		t.Fatal("record missing after import")
+	}
+	if fields["created_at"] != known || fields["created_at_state"] != "" {
+		t.Fatalf("unknown import erased the stored time: created_at=%q state=%q",
+			fields["created_at"], fields["created_at_state"])
+	}
+	if record := memoryRecordFromFields(id, "active", fields); record.CreatedAt != known || record.CreatedAtState != "" {
+		t.Fatalf("record view created_at=%q state=%q", record.CreatedAt, record.CreatedAtState)
+	}
+}
