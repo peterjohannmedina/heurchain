@@ -325,15 +325,20 @@ func TestVaultImportReconcilesOnlyCompletedExactWrites(t *testing.T) {
 				return s.reconcileVaultWrite(ctx, tenant, sv, &memoryWriteUnconfirmed{cause: io.EOF, indexRevision: op})
 			})
 
-			imported, unconfirmed := 0, 1
+			imported, stored, unconfirmed := 0, 0, 1
 			if tc.confirmed {
-				imported, unconfirmed = 1, 0
+				imported, stored, unconfirmed = 1, 1, 0
 			}
-			var receipt struct{ Imported, Failed, Skipped, Unconfirmed int }
+			if tc.name == "archived" {
+				// Confirmed storage in the cold vault is not an active index.
+				imported = 0
+			}
+			var receipt struct{ Imported, Stored, Failed, Skipped, Unconfirmed int }
 			if err := json.Unmarshal(resp.Body.Bytes(), &receipt); err != nil {
 				t.Fatal(err)
 			}
-			if resp.Code != http.StatusOK || receipt.Imported != imported || receipt.Unconfirmed != unconfirmed || receipt.Failed != 0 || receipt.Skipped != 0 {
+			if resp.Code != http.StatusOK || receipt.Imported != imported || receipt.Stored != stored ||
+				receipt.Unconfirmed != unconfirmed || receipt.Failed != 0 || receipt.Skipped != 0 {
 				t.Fatalf("status=%d receipt=%+v", resp.Code, receipt)
 			}
 			var success, accounted int
@@ -342,10 +347,14 @@ func TestVaultImportReconcilesOnlyCompletedExactWrites(t *testing.T) {
 				t.Fatal(err)
 			}
 			wantDetails := fmt.Sprintf("imported=%d skipped=0 failed=0 unconfirmed=%d", imported, unconfirmed)
-			if success != imported || !strings.Contains(details, wantDetails) {
-				t.Fatalf("audit success=%d details=%q", success, details)
+			wantSuccess := 0
+			if tc.confirmed {
+				wantSuccess = 1
 			}
-			if err := s.db.QueryRow(`SELECT COALESCE(SUM(vectors_stored), 0) FROM usage_events WHERE tenant_id='t1' AND event_type='store'`).Scan(&accounted); err != nil || accounted != imported {
+			if success != wantSuccess || !strings.Contains(details, wantDetails) {
+				t.Fatalf("audit success=%d want=%d details=%q", success, wantSuccess, details)
+			}
+			if err := s.db.QueryRow(`SELECT COALESCE(SUM(vectors_stored), 0) FROM usage_events WHERE tenant_id='t1' AND event_type='store'`).Scan(&accounted); err != nil || accounted != stored {
 				t.Fatalf("usage count=%d err=%v", accounted, err)
 			}
 		})

@@ -154,7 +154,15 @@ func openAPISpec() map[string]interface{} {
 					"properties": map[string]interface{}{
 						"id": map[string]interface{}{"type": "string"}, "text": map[string]interface{}{"type": "string"},
 						"agent_id": map[string]interface{}{"type": "string"}, "tags": map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
-						"metadata": object, "created_at": map[string]interface{}{"type": "string", "format": "date-time"},
+						"metadata": object,
+						"created_at": map[string]interface{}{
+							"type": "string", "format": "date-time",
+							"description": "Omitted when the original creation time is unknown.",
+						},
+						"created_at_state": map[string]interface{}{
+							"type": "string", "enum": []string{"unknown"},
+							"description": "Present only when created_at is omitted because the original time is unknown.",
+						},
 					},
 				},
 				"MemoryList": map[string]interface{}{

@@ -66,10 +66,9 @@ func TestLegacyUnixCreatedAtSurvivesVaultRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fellBack := false
-	got := normalizeImportedCreatedAt(record.CreatedAt, func(_, _ string) { fellBack = true })
-	if got != "2024-01-01T00:00:00Z" || fellBack {
-		t.Fatalf("legacy created_at became %q, fallback=%v", got, fellBack)
+	got, state, ok := importedCreatedAt(record, false)
+	if !ok || got != "2024-01-01T00:00:00Z" || state != "known" {
+		t.Fatalf("legacy created_at became %q state=%q ok=%v", got, state, ok)
 	}
 }
 
