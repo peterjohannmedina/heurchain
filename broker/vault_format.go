@@ -33,7 +33,7 @@ import (
 //	namespace: <scalar>              (version 2)
 //	revision: <integer>              (version 2)
 //	record_kind: <scalar>            (version 2, only when set)
-//	tags: [<scalar>, ...]            (only when non-empty)
+//	tags: [<scalar>, ...]            (when set, including [])
 //	embedding_model: <scalar>        (version 2, only with embedding)
 //	embedding: [<float>, ...]        (version 2, only when the record has no text)
 //	---
@@ -114,7 +114,8 @@ func (d vaultMarkdownDoc) render() string {
 	if d.RecordKind != "" {
 		b.WriteString("record_kind: " + yamlScalar(d.RecordKind) + "\n")
 	}
-	if len(d.Tags) > 0 {
+	// Replay compares stored JSON, so [] must remain distinct from null.
+	if d.Tags != nil {
 		b.WriteString("tags: [")
 		for i, t := range d.Tags {
 			if i > 0 {
@@ -246,9 +247,12 @@ func parseFrontmatterScalar(val string) string {
 }
 
 // parseFrontmatterTags decodes the YAML flow-style array written by the
-// exporter, e.g. `[a, b, "123"]`. Returns nil for an empty or malformed value.
+// exporter, e.g. `[a, b, "123"]`. Preserve an explicitly empty list.
 func parseFrontmatterTags(val string) []string {
 	val = strings.TrimSpace(val)
+	if val == "[]" {
+		return []string{}
+	}
 	val = strings.TrimPrefix(val, "[")
 	val = strings.TrimSuffix(val, "]")
 	if strings.TrimSpace(val) == "" {
