@@ -339,6 +339,30 @@ func TestQdrantDeleteMissingCollectionAndRoute(t *testing.T) {
 	}
 }
 
+func TestMemoryListExactNumericMetadata(t *testing.T) {
+	f := newRecallFixture(t)
+	for id, serial := range map[string]int64{"first": 9007199254740992, "second": 9007199254740993} {
+		w := f.call(t, "/store", map[string]interface{}{
+			"id": id, "embedding": []float32{1, 0}, "metadata": map[string]int64{"serial": serial},
+		})
+		if w.Code != http.StatusOK {
+			t.Fatal(w.Body.String())
+		}
+	}
+	for _, value := range []json.Number{"9007199254740993", "9007199254740993.0", "9.007199254740993e15"} {
+		w := lifecycleCall(t, f, f.s.handleMemoryList, map[string]interface{}{
+			"filters": map[string]interface{}{"metadata": map[string]json.Number{"serial": value}},
+		})
+		if w.Code != http.StatusOK {
+			t.Fatal(w.Body.String())
+		}
+		items := lifecycleJSON(t, w)["memories"].([]interface{})
+		if len(items) != 1 || items[0].(map[string]interface{})["id"] != "second" {
+			t.Errorf("filter %s returned %d records, want only second", value, len(items))
+		}
+	}
+}
+
 func TestMemoryQueryStructuredFiltersAndInvalidDates(t *testing.T) {
 	f := newRecallFixture(t)
 	f.store(t, "dated", "needle", "codex", []string{"fact"}, 1)
