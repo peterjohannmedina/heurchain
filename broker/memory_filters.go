@@ -105,7 +105,8 @@ func (f *memoryFilters) validate() error {
 				return fmt.Errorf("filter dates must be RFC3339")
 			}
 		}
-		if !start.IsZero() && !end.IsZero() && start.After(end) {
+		// The earliest supported archive instant is also Go's zero time.
+		if pair[0] != "" && pair[1] != "" && start.After(end) {
 			return fmt.Errorf("filter start must precede end")
 		}
 	}

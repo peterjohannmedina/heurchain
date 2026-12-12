@@ -105,6 +105,8 @@ func scanActivations(ctx context.Context, rdb *redis.Client, tenantID string, li
 	// SSCAN also pages, so a large set never materialises in one reply.
 	h := candidateHeap{}
 	heap.Init(&h)
+	// Use one instant for the entire ranking, independent of page latency.
+	asOf := time.Now()
 	scanned := 0
 	seen := seenIDs{}
 	var cursor uint64
@@ -143,14 +145,17 @@ func scanActivations(ctx context.Context, rdb *redis.Client, tenantID string, li
 					continue
 				}
 				vals := cmds[i].Val()
+				// A record with no readable created_at, including one stored
+				// with created_at_state: unknown, fails the scan and the
+				// tenant's ranked sweep is skipped. How undated records should
+				// take part in the relative cut is not decided yet; exempting
+				// them while the cut is still sized over the whole active set
+				// would push the entire cut onto the dated records.
 				createdAt, ok := parseCreatedAt(asString(vals[0]))
 				if !ok || !hasEmbedding[i].Val() {
 					return h, scanned, fmt.Errorf("active record %s has missing or unreadable fields", id)
 				}
-				age := time.Since(createdAt).Seconds()
-				if age < 0 {
-					age = 0
-				}
+				age := activationAgeSeconds(asOf, createdAt)
 				ac := 0
 				if s := asString(vals[1]); s != "" {
 					if n, err := strconv.Atoi(s); err == nil {
@@ -224,6 +229,26 @@ func parseCreatedAt(s string) (time.Time, bool) {
 		return time.Unix(unix, 0), true
 	}
 	return time.Time{}, false
+}
+
+// compareMemoryCreatedAt orders stored creation timestamps by instant. Whole
+// seconds, fractions of different widths, offsets and legacy Unix seconds do
+// not compare correctly as strings. Unknown or unparseable values precede
+// every known date in ascending order and compare equal to each other, so
+// callers break ties on the record ID.
+func compareMemoryCreatedAt(left, right string) int {
+	a, aKnown := parseCreatedAt(left)
+	b, bKnown := parseCreatedAt(right)
+	switch {
+	case aKnown && bKnown:
+		return a.Compare(b)
+	case aKnown:
+		return 1
+	case bKnown:
+		return -1
+	default:
+		return 0
+	}
 }
 
 // consolidateTenantRanked demotes the lowest-activation DemoteFraction of a
