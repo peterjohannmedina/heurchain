@@ -644,7 +644,7 @@ var mcpToolList = []map[string]interface{}{
 	},
 	{
 		"name":        "heurchain_promote",
-		"description": "Conditionally archive one active memory below the activation threshold. An archived item leaves active retrieval. This is not a retrieval boost; use only when archiving is intended.",
+		"description": "Conditionally archive one active memory below the activation threshold. An archived item leaves active retrieval. This is not a retrieval boost; use only when archiving is intended. An archived ID returns promoted=false with reason already_vaulted. A missing or forgotten ID returns a tool error.",
 		"inputSchema": map[string]interface{}{
 			"type":       "object",
 			"properties": map[string]interface{}{"id": map[string]interface{}{"type": "string", "description": "Vector ID to promote."}},
