@@ -512,23 +512,22 @@ func writeVaultEntry(zw *zip.Writer, tenantID, id, name, status string, data map
 // and so exported an empty Markdown body for the entire natively-stored corpus.
 // Both readers now resolve through this function so they cannot drift again.
 //
-// When the body is found, the "text" key is deleted from metaMap in *both*
-// branches — under the top-level convention so the metadata block cannot print
-// a stale second copy of the body, and under metadata.text so it is not printed
-// inside the block it was lifted out of. metaMap is left untouched only when
-// neither location holds text (the record has no body), which is also when the
-// empty string is returned. metaMap may be nil: delete on a nil map is a no-op,
-// so the caller can pass one without a guard.
+// Only a string in metadata.text can be a legacy body or a stale copy.
+// Preserve other values as caller metadata even when the record has text.
 func vaultRecordText(data map[string]string, metaMap map[string]interface{}) string {
+	legacy := takeVaultMetadataText(metaMap)
 	if t := data["text"]; t != "" {
-		delete(metaMap, "text")
 		return t
 	}
-	if t, ok := metaMap["text"].(string); ok {
+	return legacy
+}
+
+func takeVaultMetadataText(metaMap map[string]interface{}) string {
+	t, ok := metaMap["text"].(string)
+	if ok {
 		delete(metaMap, "text")
-		return t
 	}
-	return ""
+	return t
 }
 
 // ---------------------------------------------------------------------------
@@ -1744,7 +1743,8 @@ func (s *Server) importVault(w http.ResponseWriter, r *http.Request, store func(
 		if metaMap == nil {
 			metaMap = map[string]interface{}{}
 		}
-		delete(metaMap, "text")
+		// Only a legacy string body is dropped; structured metadata.text is kept.
+		takeVaultMetadataText(metaMap)
 		metaJSON, merr := json.Marshal(metaMap)
 		if merr != nil {
 			metaJSON = []byte(`{}`)
