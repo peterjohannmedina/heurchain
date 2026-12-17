@@ -352,6 +352,16 @@ local floor = tonumber(ARGV[7])
 if floor > 0 and (redis.call('SCARD', KEYS[3]) <= floor or redis.call('SISMEMBER', KEYS[3], ARGV[1]) == 0) then
   return 0
 end
+-- A selected move carries the fields its activation was scored from. A read,
+-- replacement or concurrent move since then invalidates that decision, so
+-- leave the record and its projections untouched.
+if ARGV[8] then
+  if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
+  local current = redis.call('HMGET', KEYS[1], 'created_at', 'access_count', 'namespace', 'index_revision')
+  for i = 1, 4 do
+    if (current[i] or '') ~= ARGV[7+i] then return 0 end
+  end
+end
 local fields = redis.call('HGETALL', KEYS[1])
 local docID = ARGV[1]
 local dfPrefix, tfPrefix, postingPrefix = ARGV[2], ARGV[3], ARGV[4]
@@ -409,6 +419,12 @@ func moveActiveToVault(ctx context.Context, rdb *redis.Client, tenantID, docID s
 }
 
 func moveActiveToVaultWithFloor(ctx context.Context, rdb *redis.Client, tenantID, docID string, floor int) (bool, error) {
+	return moveSelectedToVault(ctx, rdb, tenantID, docID, floor, nil)
+}
+
+// moveSelectedToVault moves the record only while the fields in selected
+// still match. A nil selection moves unconditionally.
+func moveSelectedToVault(ctx context.Context, rdb *redis.Client, tenantID, docID string, floor int, selected *activationSnapshot) (bool, error) {
 	keys := []string{
 		vecKey(tenantID, docID),
 		fmt.Sprintf("tenant:%s:vault:%s", tenantID, docID),
@@ -427,6 +443,9 @@ func moveActiveToVaultWithFloor(ctx context.Context, rdb *redis.Client, tenantID
 		time.Now().UnixMilli(),
 		semanticMember(tenantID, docID),
 		floor,
+	}
+	if selected != nil {
+		args = append(args, selected.created, selected.access, selected.namespace, selected.revision)
 	}
 	result, err := bm25MoveScript.Run(ctx, rdb, keys, args...).Int()
 	if err != nil {
