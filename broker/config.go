@@ -22,6 +22,9 @@ type Config struct {
 		// VaultExportTimeout bounds a streaming export or restore. Zero selects
 		// the 30-minute default; a negative value is rejected at load time.
 		VaultExportTimeout int `yaml:"vault_export_timeout_seconds"`
+		// VaultImportRecordLimit bounds one restore archive. Zero selects the
+		// 100,000-record default; a negative value is rejected at load time.
+		VaultImportRecordLimit int `yaml:"vault_import_record_limit"`
 	} `yaml:"server"`
 
 	Redis struct {
@@ -212,6 +215,12 @@ func loadConfig(path string) (*Config, error) {
 	}
 	if cfg.Server.VaultExportTimeout < 0 || cfg.Server.VaultExportTimeout > 86400 {
 		return nil, fmt.Errorf("server.vault_export_timeout_seconds must be between 1 and 86400")
+	}
+	if cfg.Server.VaultImportRecordLimit < 0 || cfg.Server.VaultImportRecordLimit > 10000000 {
+		return nil, fmt.Errorf("server.vault_import_record_limit must be between 1 and 10000000")
+	}
+	if cfg.Server.VaultImportRecordLimit == 0 {
+		cfg.Server.VaultImportRecordLimit = vaultImportRecordLimit
 	}
 	if cfg.Redis.Addr == "" {
 		cfg.Redis.Addr = "127.0.0.1:6379"

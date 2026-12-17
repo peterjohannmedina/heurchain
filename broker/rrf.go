@@ -21,6 +21,8 @@ type SearchResult struct {
 	AgentID           string                 `json:"agent_id,omitempty"`
 	Tags              []string               `json:"tags,omitempty"`
 	Text              string                 `json:"text,omitempty"`
+	CreatedAt         string                 `json:"created_at,omitempty"`
+	CreatedAtState    string                 `json:"created_at_state,omitempty"`
 	Metadata          json.RawMessage        `json:"metadata,omitempty"`
 	Payload           map[string]interface{} `json:"payload,omitempty"`
 }

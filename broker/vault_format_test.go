@@ -324,6 +324,21 @@ func TestVaultExportManifestDescribesEveryEntry(t *testing.T) {
 
 func importArchive(t *testing.T, s *Server, tenant string, entries map[string]string) map[string]int {
 	t.Helper()
+	status, raw := importArchiveRaw(t, s, tenant, entries)
+	if status != http.StatusOK {
+		t.Fatalf("import status %d: %v", status, raw)
+	}
+	out := map[string]int{}
+	for key, value := range raw {
+		if number, ok := value.(float64); ok {
+			out[key] = int(number)
+		}
+	}
+	return out
+}
+
+func importArchiveRaw(t *testing.T, s *Server, tenant string, entries map[string]string) (int, map[string]interface{}) {
+	t.Helper()
 	t.Setenv("ADMIN_USER", "admin")
 	t.Setenv("ADMIN_PASS", "hunter2")
 	var buf bytes.Buffer
@@ -342,14 +357,11 @@ func importArchive(t *testing.T, s *Server, tenant string, entries map[string]st
 	req.SetBasicAuth("admin", "hunter2")
 	w := httptest.NewRecorder()
 	s.handleVaultImport(w, req)
-	if w.Code != http.StatusOK {
-		t.Fatalf("import status %d: %s", w.Code, w.Body.String())
-	}
-	out := map[string]int{}
+	out := map[string]interface{}{}
 	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
 		t.Fatalf("import reply: %v: %s", err, w.Body.String())
 	}
-	return out
+	return w.Code, out
 }
 
 func TestVaultImportRestoresTierKindAndBareVectors(t *testing.T) {
@@ -362,15 +374,11 @@ func TestVaultImportRestoresTierKindAndBareVectors(t *testing.T) {
 	got := importArchive(t, f.s, "t1", map[string]string{
 		"tiered.md":     doc(vaultMarkdownDoc{ID: "tiered", Namespace: "self", Text: "identity memory"}),
 		"checkpoint.md": doc(vaultMarkdownDoc{ID: "checkpoint", Namespace: "self", RecordKind: "checkpoint", Text: "{}"}),
-		"other-kind.md": doc(vaultMarkdownDoc{ID: "other-kind", RecordKind: "invented", Text: "ordinary memory"}),
 		"bare.md":       doc(vaultMarkdownDoc{ID: "bare", Embedding: "[0.25,0.5]", EmbeddingModel: "elsewhere"}),
-		"no-vector.md":  doc(vaultMarkdownDoc{ID: "no-vector"}),
-		"bad-vector.md": doc(vaultMarkdownDoc{ID: "bad-vector", Embedding: `["x"]`}),
-		"bad-tier.md":   doc(vaultMarkdownDoc{ID: "bad-tier", Namespace: "no-such-tier", Text: "refused"}),
 		"manifest.json": `{"records":[]}`,
 	})
-	if got["imported"] != 4 || got["skipped"] != 2 || got["failed"] != 1 {
-		t.Fatalf("import counts = %v, want imported 4 (tiered, checkpoint, other-kind, bare), skipped 2 (no usable vector), failed 1 (unknown tier)", got)
+	if got["imported"] != 3 || got["stored"] != 3 || got["skipped"] != 0 || got["failed"] != 0 {
+		t.Fatalf("import counts = %v, want imported/stored 3, skipped 0, failed 0", got)
 	}
 	field := func(id, name string) string {
 		t.Helper()
@@ -380,8 +388,8 @@ func TestVaultImportRestoresTierKindAndBareVectors(t *testing.T) {
 	if field("tiered", "namespace") != "self" {
 		t.Errorf("namespace restored as %q, want self", field("tiered", "namespace"))
 	}
-	if field("checkpoint", "record_kind") != "checkpoint" || field("other-kind", "record_kind") != "" {
-		t.Errorf("record_kind restored as %q and %q, want checkpoint and empty", field("checkpoint", "record_kind"), field("other-kind", "record_kind"))
+	if field("checkpoint", "record_kind") != "checkpoint" {
+		t.Errorf("record_kind restored as %q, want checkpoint", field("checkpoint", "record_kind"))
 	}
 	if field("bare", "embedding") != "[0.25,0.5]" || field("bare", "embedding_model") != "elsewhere" || field("bare", "text") != "" {
 		t.Errorf("bare vector restored as embedding=%q model=%q text=%q", field("bare", "embedding"), field("bare", "embedding_model"), field("bare", "text"))
@@ -389,10 +397,43 @@ func TestVaultImportRestoresTierKindAndBareVectors(t *testing.T) {
 	if field("tiered", "embedding_model") != "ollama:fixture" {
 		t.Errorf("a record with text must be re-embedded here, got model %q", field("tiered", "embedding_model"))
 	}
-	for _, id := range []string{"no-vector", "bad-vector", "bad-tier"} {
-		if n, _ := f.s.rdb.Exists(ctx, vecKey("t1", id)).Result(); n != 0 {
-			t.Errorf("%s was stored", id)
+}
+
+func TestVaultImportInvalidArchiveWritesNothing(t *testing.T) {
+	f := newRecallFixture(t)
+	ctx := context.Background()
+	doc := func(d vaultMarkdownDoc) string {
+		d.Tenant, d.CreatedAt, d.MetaJSON = "t1", "2026-01-02T03:04:05Z", []byte("{}")
+		return d.render()
+	}
+	status, resp := importArchiveRaw(t, f.s, "t1", map[string]string{
+		"good.md":      doc(vaultMarkdownDoc{ID: "good", Text: "valid body"}),
+		"bad-tier.md":  doc(vaultMarkdownDoc{ID: "bad-tier", Namespace: "no-such-tier", Text: "refused"}),
+		"no-vector.md": doc(vaultMarkdownDoc{ID: "no-vector"}),
+	})
+	if status != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400: %v", status, resp)
+	}
+	for _, field := range []string{"stored", "imported", "indexed"} {
+		if resp[field] != float64(0) {
+			t.Errorf("%s = %v, want 0", field, resp[field])
 		}
+	}
+	if n, _ := f.s.rdb.SCard(ctx, vecSetKey("t1")).Result(); n != 0 {
+		t.Errorf("SCARD = %d, want 0", n)
+	}
+	if n, _ := f.s.rdb.Exists(ctx, vecKey("t1", "good")).Result(); n != 0 {
+		t.Errorf("valid record was written despite an invalid archive")
+	}
+	var usage, audit int
+	if err := f.s.db.QueryRow(`SELECT COUNT(*) FROM usage_events WHERE tenant_id='t1'`).Scan(&usage); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.db.QueryRow(`SELECT COUNT(*) FROM audit_log WHERE tenant_id='t1' AND action='vault.import'`).Scan(&audit); err != nil {
+		t.Fatal(err)
+	}
+	if usage != 0 || audit != 0 {
+		t.Errorf("invalid archive wrote usage=%d audit=%d, want 0/0", usage, audit)
 	}
 }
 

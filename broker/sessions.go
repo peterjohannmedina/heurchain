@@ -208,11 +208,12 @@ func agentSessions(ctx context.Context, rdb *redis.Client, tenantID, agentID str
 }
 
 type agentMemoryItem struct {
-	ID        string                 `json:"id"`
-	Text      string                 `json:"text"`
-	Tags      []string               `json:"tags,omitempty"`
-	Metadata  map[string]interface{} `json:"metadata,omitempty"`
-	CreatedAt string                 `json:"created_at"`
+	ID             string                 `json:"id"`
+	Text           string                 `json:"text"`
+	Tags           []string               `json:"tags,omitempty"`
+	Metadata       map[string]interface{} `json:"metadata,omitempty"`
+	CreatedAt      string                 `json:"created_at,omitempty"`
+	CreatedAtState string                 `json:"created_at_state,omitempty"`
 }
 
 func recentAgentMemories(ctx context.Context, rdb *redis.Client, tenantID, agentID string, limit int) ([]agentMemoryItem, error) {
@@ -245,10 +246,11 @@ func recentAgentMemories(ctx context.Context, rdb *redis.Client, tenantID, agent
 			continue
 		}
 		item := agentMemoryItem{
-			ID:        id,
-			Text:      data["text"],
-			Tags:      parseTags(data["tags"]),
-			CreatedAt: data["created_at"],
+			ID:             id,
+			Text:           data["text"],
+			Tags:           parseTags(data["tags"]),
+			CreatedAt:      displayCreatedAt(data["created_at"]),
+			CreatedAtState: data["created_at_state"],
 		}
 		if raw := data["metadata"]; raw != "" {
 			_ = json.Unmarshal([]byte(raw), &item.Metadata)
@@ -257,7 +259,10 @@ func recentAgentMemories(ctx context.Context, rdb *redis.Client, tenantID, agent
 	}
 
 	sort.Slice(items, func(i, j int) bool {
-		return items[i].CreatedAt > items[j].CreatedAt
+		if cmp := compareMemoryCreatedAt(items[i].CreatedAt, items[j].CreatedAt); cmp != 0 {
+			return cmp > 0
+		}
+		return items[i].ID < items[j].ID
 	})
 	if len(items) > limit {
 		items = items[:limit]

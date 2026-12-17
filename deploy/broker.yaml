@@ -10,6 +10,8 @@ server:
   timeout_seconds: 30
   # Streaming vault export/import budget. Omitted = 1800 seconds.
   # vault_export_timeout_seconds: 1800
+  # Maximum records in one restore archive. Omitted = 100000.
+  # vault_import_record_limit: 100000
 
 redis:
   addr: "redis:6379"

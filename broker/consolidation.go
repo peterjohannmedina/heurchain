@@ -164,6 +164,7 @@ func activation(accessCount int, ageSeconds float64, namespace string) float64 {
 //
 // Returns count of promoted documents.
 func consolidateTenant(ctx context.Context, rdb *redis.Client, tenantID string) (int, error) {
+	asOf := time.Now()
 	pattern := fmt.Sprintf("tenant:%s:vec:*", tenantID)
 	prefix := fmt.Sprintf("tenant:%s:vec:", tenantID)
 	var cursor uint64
@@ -207,6 +208,12 @@ func consolidateTenant(ctx context.Context, rdb *redis.Client, tenantID string) 
 				continue
 			}
 
+			if data["created_at_state"] == "unknown" {
+				// Skipped here, like an empty created_at below: an unknown
+				// age cannot be scored against the threshold. How undated
+				// records should decay or demote is pending an owner decision.
+				continue
+			}
 			createdAtStr := data["created_at"]
 			if createdAtStr == "" {
 				continue
@@ -222,10 +229,7 @@ func consolidateTenant(ctx context.Context, rdb *redis.Client, tenantID string) 
 				continue
 			}
 
-			ageSeconds := time.Since(createdAt).Seconds()
-			if ageSeconds < 0 {
-				ageSeconds = 0
-			}
+			ageSeconds := activationAgeSeconds(asOf, createdAt)
 
 			accessCount := activationAccessCount(data)
 
@@ -374,6 +378,9 @@ func promoteSingleDoc(ctx context.Context, rdb *redis.Client, tenantID, docID st
 		return false, 0, fmt.Errorf("document not found")
 	}
 
+	if data["created_at_state"] == "unknown" {
+		return false, 0, fmt.Errorf("unknown created_at is not scorable")
+	}
 	createdAtStr := data["created_at"]
 	if createdAtStr == "" {
 		return false, 0, fmt.Errorf("missing created_at")
@@ -388,10 +395,7 @@ func promoteSingleDoc(ctx context.Context, rdb *redis.Client, tenantID, docID st
 		return false, 0, fmt.Errorf("invalid created_at: %s", createdAtStr)
 	}
 
-	ageSeconds := time.Since(createdAt).Seconds()
-	if ageSeconds < 0 {
-		ageSeconds = 0
-	}
+	ageSeconds := activationAgeSeconds(time.Now(), createdAt)
 
 	accessCount := activationAccessCount(data)
 
@@ -479,4 +483,13 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 		"promoted":   promoted,
 		"activation": activationScore,
 	})
+}
+
+// activationAgeSeconds covers the full archive date range. time.Duration
+// saturates at about 292 years. Subtract the integral and fractional parts
+// separately so nearby times retain sub-second differences.
+func activationAgeSeconds(asOf, created time.Time) float64 {
+	seconds := float64(asOf.Unix()) - float64(created.Unix())
+	fraction := float64(asOf.Nanosecond()-created.Nanosecond()) / 1e9
+	return max(0, seconds+fraction)
 }
