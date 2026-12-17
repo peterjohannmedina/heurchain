@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"time"
 )
 
@@ -52,6 +53,7 @@ func (f *memoryFilters) UnmarshalJSON(raw []byte) error {
 	type plain memoryFilters
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
+	decoder.UseNumber()
 	return decoder.Decode((*plain)(f))
 }
 
@@ -85,7 +87,12 @@ func (f *memoryFilters) validate() error {
 			if len(value) > 1024 {
 				return fmt.Errorf("metadata filter value too long")
 			}
-		case bool, float64:
+		case bool:
+		case json.Number:
+			// Keep the decoder's previous range check without rounding the value.
+			if _, err := value.Float64(); err != nil {
+				return fmt.Errorf("metadata filter number out of range")
+			}
 		default:
 			return fmt.Errorf("metadata filters accept only string, number or boolean values")
 		}
@@ -113,6 +120,27 @@ func (f *memoryFilters) validate() error {
 	return nil
 }
 
+// Both decoders retain JSON numbers so adjacent large integers stay distinct.
+// Compare different spellings by value, e.g. 10, 10.0 and 1e1.
+func metadataFilterEqual(stored, filter interface{}) bool {
+	if stored == filter {
+		return true
+	}
+	a, aNumber := stored.(json.Number)
+	b, bNumber := filter.(json.Number)
+	if !aNumber || !bNumber {
+		return false
+	}
+	if i, err := a.Int64(); err == nil {
+		if j, err := b.Int64(); err == nil {
+			return i == j
+		}
+	}
+	x, okX := new(big.Rat).SetString(a.String())
+	y, okY := new(big.Rat).SetString(b.String())
+	return okX && okY && x.Cmp(y) == 0
+}
+
 func (f *memoryFilters) matches(record memoryRecord) bool {
 	if f == nil {
 		return true
@@ -129,11 +157,12 @@ func (f *memoryFilters) matches(record memoryRecord) bool {
 	if !tagsIntersect(record.Tags, f.Tags) {
 		return false
 	}
-	var meta map[string]interface{}
-	_ = json.Unmarshal(record.Metadata, &meta)
-	for k, v := range f.Metadata {
-		if meta[k] != v {
-			return false
+	if len(f.Metadata) > 0 {
+		meta, _ := decodeMetadataObject(string(record.Metadata))
+		for k, v := range f.Metadata {
+			if !metadataFilterEqual(meta[k], v) {
+				return false
+			}
 		}
 	}
 	for _, window := range [][3]string{{record.CreatedAt, f.CreatedAfter, f.CreatedBefore}, {record.UpdatedAt, f.UpdatedAfter, f.UpdatedBefore}} {
