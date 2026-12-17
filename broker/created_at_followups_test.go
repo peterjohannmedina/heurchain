@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -28,6 +30,39 @@ func TestNormalizeKnownCreatedAtKeepsFullPrecision(t *testing.T) {
 		got, ok := normalizeKnownCreatedAt(raw)
 		if !ok || got != want {
 			t.Errorf("normalizeKnownCreatedAt(%q) = %q, %v; want %q", raw, got, ok, want)
+		}
+	}
+}
+
+// The sub-nanosecond check reads only the fraction's own digit run, never the
+// zone offset after it. Digits beyond the ninth must be zero.
+func TestNormalizeKnownCreatedAtFractionWidths(t *testing.T) {
+	zones := map[string]int{"Z": 0, "+05:30": 5*3600 + 30*60, "-08:00": -8 * 3600, "+05:45": 5*3600 + 45*60}
+	for n := 1; n <= 12; n++ {
+		kept := n
+		if kept > 9 {
+			kept = 9
+		}
+		frac := "123456789"[:kept] + strings.Repeat("0", n-kept)
+		nanos, _ := strconv.Atoi("123456789"[:kept] + strings.Repeat("0", 9-kept))
+		for zone, offset := range zones {
+			raw := "2024-03-04T05:06:07." + frac + zone
+			want := time.Date(2024, 3, 4, 5, 6, 7, nanos, time.FixedZone("", offset)).UTC().Format(time.RFC3339Nano)
+			if got, ok := normalizeKnownCreatedAt(raw); !ok || got != want {
+				t.Errorf("normalizeKnownCreatedAt(%q) = %q, %v; want %q", raw, got, ok, want)
+			}
+			if n < 10 {
+				continue
+			}
+			for _, bad := range []string{
+				"123456789" + strings.Repeat("0", n-10) + "1", // last digit nonzero
+				"1234567891" + strings.Repeat("0", n-10),      // tenth digit nonzero
+			} {
+				raw := "2024-03-04T05:06:07." + bad + zone
+				if got, ok := normalizeKnownCreatedAt(raw); ok {
+					t.Errorf("normalizeKnownCreatedAt(%q) = %q, want rejection", raw, got)
+				}
+			}
 		}
 	}
 }

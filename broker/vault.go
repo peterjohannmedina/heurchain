@@ -1103,9 +1103,11 @@ func normalizeKnownCreatedAt(raw string) (string, bool) {
 	}
 	// Go truncates sub-nanosecond digits and normalizes offsets with
 	// hour 24 or minute 60. Do not silently restore a different instant.
+	// Only the contiguous digit run after the separator is the fraction;
+	// the digits after it belong to the zone offset.
 	if i := strings.IndexAny(raw, ".,"); i >= 0 {
-		for j := i + 10; j < len(raw) && raw[j] >= '0' && raw[j] <= '9'; j++ {
-			if raw[j] != '0' {
+		for j := i + 1; j < len(raw) && raw[j] >= '0' && raw[j] <= '9'; j++ {
+			if j-i > 9 && raw[j] != '0' {
 				return "", false
 			}
 		}
