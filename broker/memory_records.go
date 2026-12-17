@@ -89,11 +89,11 @@ func storeMemoryFields(ctx context.Context, rdb *redis.Client, tenant string, sv
 	if sv.ExpectedRevision != nil {
 		expected = *sv.ExpectedRevision
 	}
-	args := []interface{}{sv.ID, expected, memoryRevisionRetention, sv.ChangeReason, time.Now().UnixMilli(), semanticMember(tenant, sv.ID)}
+	args := []interface{}{sv.ID, expected, memoryRevisionRetention, sv.ChangeReason, time.Now().UnixMilli(), semanticMember(tenant, sv.ID), sv.protectActive}
 	for k, v := range fields {
 		args = append(args, k, v)
 	}
-	const script = `
+	const script = vaultImportCheckLua + `
 local function completeOperation(marker, operation)
   redis.call('SADD', KEYS[3], ARGV[1])
   redis.call('ZADD', KEYS[6], ARGV[5], ARGV[6])
@@ -108,13 +108,18 @@ for i = 1, #old, 2 do previous[old[i]] = old[i+1] end
 local revision = tonumber(previous.revision or '1')
 if #old == 0 then revision = 0 end
 local incoming = {}
-for i = 7, #ARGV, 2 do incoming[ARGV[i]] = ARGV[i+1] end
+for i = 8, #ARGV, 2 do incoming[ARGV[i]] = ARGV[i+1] end
 local active = redis.call('EXISTS', KEYS[1]) == 1
 -- A retry of this exact operation can finish a partially applied write
 -- without changing its revision or saving a second history entry.
 if active and previous.index_revision == incoming.index_revision then
   completeOperation('completed_index_revision', incoming.index_revision)
   return {revision, 1}
+end
+-- A writer may have won the ID while the restore was embedding.
+if active and ARGV[7] == '1' then
+  local outcome = checkImport(KEYS[1], KEYS[3], ARGV[1], incoming.text)
+  if outcome ~= 0 then return {-4, outcome} end
 end
 if tonumber(ARGV[2]) >= 0 and tonumber(ARGV[2]) ~= revision then return {-1, revision} end
 if previous.record_kind == 'checkpoint' and (incoming.record_kind ~= 'checkpoint' or previous.text ~= incoming.text or previous.agent_id ~= incoming.agent_id) then return {-3, revision} end
@@ -204,6 +209,9 @@ return {revision + 1, 1}`
 	}
 	if result[0] == -1 {
 		return errMemoryConflict
+	}
+	if result[0] == -4 {
+		return &vaultImportSkip{conflict: result[1] == 2}
 	}
 	if result[0] == -3 {
 		return errCheckpointImmutable
