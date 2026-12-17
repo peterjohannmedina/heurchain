@@ -476,6 +476,36 @@ func (h *beforeNthScan) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	}
 }
 
+func TestVaultReplayPreservesEmptyTags(t *testing.T) {
+	f := newRecallFixture(t)
+	ctx := context.Background()
+	const tenant, id = "t1", "empty-tags"
+	f.store(t, id, "", "agent", []string{}, 1)
+	key := vecKey(tenant, id)
+	before := f.s.rdb.HGetAll(ctx, key).Val()
+	archive := exportVault(t, f.s, tenant)
+	if n, err := f.s.rdb.SRem(ctx, vecSetKey(tenant), id).Result(); err != nil || n != 1 {
+		t.Fatalf("remove membership: removed=%d err=%v", n, err)
+	}
+
+	receipt := importArchive(t, f.s, tenant, archive)
+	if receipt["skipped"] != 1 || receipt["imported"] != 0 || !f.s.rdb.SIsMember(ctx, vecSetKey(tenant), id).Val() {
+		t.Errorf("expected a membership repair, got %v", receipt)
+	}
+	after := f.s.rdb.HGetAll(ctx, key).Val()
+	for _, field := range []string{"tags", "revision", "created_at", "updated_at"} {
+		if after[field] != before[field] {
+			t.Errorf("%s changed from %q to %q", field, before[field], after[field])
+		}
+	}
+	if n := f.s.rdb.LLen(ctx, memoryVersionsKey(tenant, id)).Val(); n != 0 {
+		t.Errorf("repair added %d history entries", n)
+	}
+	if n := replaySideEffects(t, f, "").usage; n != 1 {
+		t.Errorf("got %d store charges, want only the original store", n)
+	}
+}
+
 func TestVaultImportMissingMembershipPreservesCheckpointKind(t *testing.T) {
 	s := newRecallFixture(t).s
 	ctx := context.Background()
