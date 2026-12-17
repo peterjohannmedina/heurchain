@@ -7,6 +7,9 @@ import (
 )
 
 // Use the store directly. The importer normally skips existing active IDs.
+// This pins the order in the store script: the stored known time must replace
+// an incoming unknown BEFORE the same-content check, or the replay is seen as
+// a change and bumps the revision and history.
 func TestStoreUnknownReplayKeepsKnownRevision(t *testing.T) {
 	ctx := context.Background()
 	rdb := newTestRedis(t)
@@ -69,6 +72,35 @@ func TestRehydrateDistinctUndatedRecordsConflict(t *testing.T) {
 	}
 	if rdb.HGet(ctx, active, "text").Val() != "new" || rdb.Exists(ctx, cold).Val() != 1 {
 		t.Fatal("conflict changed a record")
+	}
+}
+
+// The restore guard reads a missing revision as "1"; the post-restore check
+// must agree, or an admitted retry is mutated and then reported as a conflict
+// on every attempt.
+func TestRehydrateMissingRevisionMatchesDefault(t *testing.T) {
+	for _, created := range []string{"", "2024-05-06T07:08:09Z"} {
+		f := newRecallFixture(t)
+		ctx := context.Background()
+		rdb := f.s.rdb
+		const id = "rev-default"
+		cold, active := memoryVaultKey("t1", id), vecKey("t1", id)
+		state := ""
+		if created == "" {
+			state = "unknown"
+		}
+		if err := rdb.HSet(ctx, cold, "text", "body", "embedding", "[1,0]", "created_at", created).Err(); err != nil {
+			t.Fatal(err)
+		}
+		if err := rdb.HSet(ctx, active, "text", "body", "embedding", "[1,0]", "created_at", created, "created_at_state", state, "revision", "1").Err(); err != nil {
+			t.Fatal(err)
+		}
+		if err := rehydrateVaultDoc(ctx, rdb, "t1", id); err != nil {
+			t.Fatalf("created_at=%q: restore error = %v", created, err)
+		}
+		if rdb.Exists(ctx, cold).Val() != 0 || rdb.HGet(ctx, active, "revision").Val() != "1" {
+			t.Fatalf("created_at=%q: restore incomplete: %v", created, rdb.HGetAll(ctx, active).Val())
+		}
 	}
 }
 

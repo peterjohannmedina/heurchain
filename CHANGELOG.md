@@ -70,6 +70,9 @@ initial self-hosted broker is `v0.6.1`. npm packages use `npm-v*` tags.
   nonzero digits beyond nanoseconds and UTC years outside 0001-9999 before writing any
   records. Extra trailing zeros are accepted. An ordinary update of a
   record that has no creation time records it as unknown instead of stamping the update time.
+- A `manifest.json` that lacks `format`, `count` or `records`, or whose `active`/`archived`
+  totals are not integers, is read strictly: blank creation times are rejected rather than
+  restored as unknown, as for any malformed manifest.
 - Ranked demotion still skips a tenant whose active set holds a record with no readable
   creation time, including one marked unknown; how undated records should decay or demote
   is not decided yet. Importing an unknown creation time over a stored record that already

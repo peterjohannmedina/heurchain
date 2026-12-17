@@ -941,12 +941,20 @@ func rehydrateVaultDocWithAfterProjection(
 // not reliably a write counter. Hashing the content is stronger anyway — it
 // detects a change to any field that matters, not just a change that also
 // bumped a timestamp.
+//
+// A missing revision reads as "1", as in restoreActiveFromVault's guard and
+// /memory/get: records written before revisions existed carry no field, and a
+// copy without one is the same version as an active hash holding "1".
 func activeDocFingerprint(data map[string]string) string {
 	h := fnv.New128a()
 	for _, field := range []string{"text", "metadata", "embedding", "agent_id", "tags", "namespace", "embedding_model", "record_kind", "revision", "index_revision", "created_at_state"} {
+		value := data[field]
+		if field == "revision" && value == "" {
+			value = "1"
+		}
 		_, _ = h.Write([]byte(field))
 		_, _ = h.Write([]byte{0})
-		_, _ = h.Write([]byte(data[field]))
+		_, _ = h.Write([]byte(value))
 		_, _ = h.Write([]byte{0})
 	}
 	return string(h.Sum(nil))
