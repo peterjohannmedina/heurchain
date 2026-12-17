@@ -43,6 +43,17 @@ type demoteCandidate struct {
 	activation float64
 	namespace  string
 	accessCnt  int
+	selected   activationSnapshot
+}
+
+// activationSnapshot holds the exact stored fields an activation was scored
+// from, with absent fields as "". The vault move rechecks them atomically.
+type activationSnapshot struct {
+	created, access, namespace, revision string
+}
+
+func activationFields(data map[string]string) activationSnapshot {
+	return activationSnapshot{data["created_at"], data["access_count"], data["namespace"], data["index_revision"]}
 }
 
 // candidateHeap is a MAX-heap on activation, used to retain the K *lowest*
@@ -129,11 +140,12 @@ func scanActivations(ctx context.Context, rdb *redis.Client, tenantID string, li
 			cmds := make([]*redis.SliceCmd, len(ids))
 			hasEmbedding := make([]*redis.BoolCmd, len(ids))
 			for i, id := range ids {
-				// Only the three fields activation needs — HGetAll would pull
-				// the embedding (~9.5 KB each) for every document in the
-				// corpus. HMGet returns positional values, nil when absent.
+				// Only the three fields activation needs, plus the write
+				// revision the move rechecks — HGetAll would pull the embedding
+				// (~9.5 KB each) for every document in the corpus. HMGet
+				// returns positional values, nil when absent.
 				key := vecKey(tenantID, id)
-				cmds[i] = pipe.HMGet(ctx, key, "created_at", "access_count", "namespace")
+				cmds[i] = pipe.HMGet(ctx, key, "created_at", "access_count", "namespace", "index_revision")
 				hasEmbedding[i] = pipe.HExists(ctx, key, "embedding")
 			}
 			if _, err := pipe.Exec(ctx); err != nil {
@@ -174,6 +186,7 @@ func scanActivations(ctx context.Context, rdb *redis.Client, tenantID string, li
 					activation: activationRanked(ac, age, ns),
 					namespace:  ns,
 					accessCnt:  ac,
+					selected:   activationSnapshot{asString(vals[0]), asString(vals[1]), ns, asString(vals[3])},
 				}, limit)
 			}
 		}
@@ -328,7 +341,7 @@ func consolidateTenantRanked(ctx context.Context, rdb *redis.Client, tenantID st
 				c.docID, tenantID, c.activation, c.namespace, c.accessCnt)
 			continue
 		}
-		moved, err := vaultDocWithFloor(ctx, rdb, tenantID, c.docID, floor)
+		moved, err := vaultSelectedDoc(ctx, rdb, tenantID, c.docID, floor, &c.selected)
 		if err != nil {
 			log.Printf("consolidation: promotion failed %s/%s: %v", tenantID, c.docID, err)
 			continue
@@ -355,6 +368,12 @@ func vaultDoc(ctx context.Context, rdb *redis.Client, tenantID, docID string) er
 }
 
 func vaultDocWithFloor(ctx context.Context, rdb *redis.Client, tenantID, docID string, floor int) (moved bool, err error) {
+	return vaultSelectedDoc(ctx, rdb, tenantID, docID, floor, nil)
+}
+
+// vaultSelectedDoc is vaultDocWithFloor for a decision made from selected.
+// It reports moved=false, without error, when the record changed since.
+func vaultSelectedDoc(ctx context.Context, rdb *redis.Client, tenantID, docID string, floor int, selected *activationSnapshot) (moved bool, err error) {
 	unlock := lockMemoryTenant(tenantID)
 	defer unlock()
 	defer func() {
@@ -362,7 +381,7 @@ func vaultDocWithFloor(ctx context.Context, rdb *redis.Client, tenantID, docID s
 			consolidationMetrics.promotionFailures.Add(1)
 		}
 	}()
-	moved, err = moveActiveToVaultWithFloor(ctx, rdb, tenantID, docID, floor)
+	moved, err = moveSelectedToVault(ctx, rdb, tenantID, docID, floor, selected)
 	if err != nil || !moved {
 		return moved, err
 	}
