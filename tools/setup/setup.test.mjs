@@ -269,7 +269,7 @@ test('Copilot: portable MCP and skill preserve an existing hook file', async () 
 
 test('Antigravity: appending and removing the memory rule preserves the original bytes', () => {
   const block=memoryRulesBlock();
-  for(const original of ['', 'No final newline', 'First\n\nLast\n', '\r\n  \r\n', '# Rules\r\n\r\nKeep this.\r\n\r\n', '\uFEFF# Rules\r\n\nMixed endings\n']){
+  for(const original of ['', 'No final newline', 'First\n\nLast\n', '\r\n  \r\n', '# Rules\r\n\r\nKeep this.\r\n\r\n', '\uFEFF# Rules\r\n\nMixed endings\n', 'Keep this\r', 'First\nLast\r']){
     assert.equal(mergeRulesBlock(original,'',{remove:true}),original);
     const installed=mergeRulesBlock(original,block);
     assert.ok(installed.startsWith(original));
@@ -286,6 +286,20 @@ test('Antigravity: update the marked block in place between user rules', () => {
   const old=block.replace('## HeurChain memory','## Earlier version');
   assert.equal(mergeRulesBlock(before+old+after,block),installed);
   assert.equal(mergeRulesBlock('One\n'+block+'\nTwo','',{remove:true}),'One\nTwo');
+  assert.equal(mergeRulesBlock('\uFEFF'+block+'\r\nTwo','',{remove:true}),'\uFEFFTwo');
+});
+
+test('Antigravity: a partial or inline marker cannot claim user rules', () => {
+  const block=memoryRulesBlock(),start=block.split('\n')[0],end=block.split('\n').at(-1);
+  for(const text of [
+    'Notes\n<!-- heurchain-memory:start (\nKeep my rules\n'+end,
+    start+' more text\nKeep my rules\n'+end,
+    'One'+block+'\r\nTwo', 'One\n'+block+'Two',
+    block+'\n<!-- heurchain-memory:end', '<!-- heurchain-memory:start -->\n'+block,
+  ]){
+    assert.throws(()=>mergeRulesBlock(text,block),/block markers/);
+    assert.throws(()=>mergeRulesBlock(text,'',{remove:true}),/block markers/);
+  }
 });
 
 test('Antigravity: do not guess which text to replace or remove with ambiguous markers', () => {

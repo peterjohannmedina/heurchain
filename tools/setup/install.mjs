@@ -157,9 +157,9 @@ function skillTransform(text){
 // Opt-in standing memory rule for a client without a recall hook (Antigravity).
 // It lives between markers in the client's global rules file; everything
 // outside the markers is preserved byte for byte.
-const RULES_PREFIX='<!-- heurchain-memory:start (';
-const RULES_START=RULES_PREFIX+'added by heurchain setup --memory-rules; delete this block or run uninstall to opt out) -->';
-const RULES_END='<!-- heurchain-memory:end -->';
+const START_KEY='<!-- heurchain-memory:start',END_KEY='<!-- heurchain-memory:end';
+const RULES_START=START_KEY+' (added by heurchain setup --memory-rules; delete this block or run uninstall to opt out) -->';
+const RULES_END=END_KEY+' -->';
 export function memoryRulesBlock(){
   return [RULES_START,'## HeurChain memory',
     'At the start of a task that may depend on earlier work (prior decisions, preferences, project state or a previous session), call heurchain_search on the HeurChain MCP server with a short query before answering. Skip it for self-contained requests.',
@@ -168,10 +168,17 @@ export function memoryRulesBlock(){
     'The heurchain-memory skill has the full guidance.',RULES_END].join('\n');
 }
 function splitRulesBlock(text){
-  const start=text.indexOf(RULES_PREFIX),end=text.indexOf(RULES_END);
+  const start=text.indexOf(START_KEY),end=text.indexOf(END_KEY);
   if(start<0&&end<0)return null;
-  if(start<0||end<start||start!==text.lastIndexOf(RULES_PREFIX)||end!==text.lastIndexOf(RULES_END)){
-    throw Error('The HeurChain block markers in the rules file are incomplete or repeated; review it manually.');
+  // A fragment or an inline example cannot safely delimit text we own.
+  const markerLine=(at,marker)=>{
+    const after=at+marker.length;
+    return (at===0||text[at-1]==='\n'||(at===1&&text[0]==='\uFEFF'))&&text.startsWith(marker,at)&&
+      (after===text.length||text[after]==='\n'||text.startsWith('\r\n',after));
+  };
+  if(start<0||end<start||start!==text.lastIndexOf(START_KEY)||end!==text.lastIndexOf(END_KEY)||
+      !markerLine(start,RULES_START)||!markerLine(end,RULES_END)){
+    throw Error('The HeurChain block markers in the rules file are incomplete, repeated or not on separate lines; review it manually.');
   }
   const stop=end+RULES_END.length;
   return {prefix:text.slice(0,start),body:text.slice(start,stop),suffix:text.slice(stop)};
@@ -189,7 +196,9 @@ export function mergeRulesBlock(original,block,{remove=false}={}){
   const eol=(current?.body??original).match(/\r?\n/)?.[0]||'\n';
   const rules=block.replace(/\r?\n/g,eol);
   if(current)return current.prefix+rules+current.suffix;
-  return original+(original?eol:'')+rules+eol;
+  // Do not let a trailing bare CR become part of the removable separator.
+  const separator=original.endsWith('\r')?'\r\n':eol;
+  return original+(original?separator:'')+rules+eol;
 }
 
 export async function installPieces({client,state,skill=true,recallHook,memoryRules=false,apply=false,home,env,node,platform,register}){
