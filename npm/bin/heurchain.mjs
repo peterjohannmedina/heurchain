@@ -2,8 +2,9 @@
 // heurchain: install and run self-hosted HeurChain from the npm package.
 //
 //   npx heurchain init [DIR] [--port N] [--embedder bundled|host-ollama|openai]
-//                                     unpack the server (broker source, Compose stack, agent
-//                                     setup, skill, docs) and write a private deploy/.env
+//                      [--project NAME]  unpack the server (broker source, Compose stack, agent
+//                                     setup, skill, docs) and write a private deploy/.env;
+//                                     --project names a second stack's Compose project
 //   npx heurchain up [DIR] [--build]  pull the prebuilt broker image (or build it), start the
 //                                     stack, prepare the embedding model, wait until ready
 //   npx heurchain tenant [DIR] --name N --email E
@@ -50,6 +51,17 @@ function readEnv(dir){
   return Object.fromEntries(readFileSync(envPath(dir),'utf8').split(/\r?\n/).filter(l=>/^[A-Z_][A-Z0-9_]*=/.test(l)).map(l=>[l.slice(0,l.indexOf('=')),l.slice(l.indexOf('=')+1)]));
 }
 const baseUrl=env=>`http://127.0.0.1:${env.HEURCHAIN_PORT||'8080'}`;
+// Compose project: deploy/compose.yaml takes its name from HEURCHAIN_PROJECT (default
+// heurchain, as before). When it is set, the CLI also passes it as -p, so a
+// COMPOSE_PROJECT_NAME in the shell cannot point this directory at another stack.
+// Unset, the Compose arguments are exactly those of earlier versions.
+export const DEFAULT_PROJECT='heurchain';
+export const PROJECT_RE=/^[a-z0-9][a-z0-9_-]*$/;
+export const projectOf=env=>env.HEURCHAIN_PROJECT||DEFAULT_PROJECT;
+export function composeArgs(dir,env){
+  const file=join(dir,'deploy','compose.yaml'),p=env.HEURCHAIN_PROJECT;
+  return p?['-f',file,'-p',p]:['-f',file];
+}
 // Set KEY=value, replacing an existing or commented-out line; append otherwise.
 export function setEnv(text,key,value){
   const line=`${key}=${value}`,re=new RegExp(`^#?\\s*${key}=.*$`,'m');
@@ -75,8 +87,9 @@ function compose(){
   }
   fail('Docker Compose v2 was not found. Install Docker Engine (or Docker Desktop), or Podman with "podman compose", then retry.');
 }
-function run(c,dir,args){
-  const r=spawnSync(c.cmd,[...c.pre,'-f',join(dir,'deploy','compose.yaml'),...args],{cwd:dir,stdio:'inherit',windowsHide:true});
+function run(c,dir,env,args){
+  if(env.HEURCHAIN_PROJECT&&!PROJECT_RE.test(env.HEURCHAIN_PROJECT))fail('HEURCHAIN_PROJECT in deploy/.env must be lowercase letters, digits, "-" or "_", starting with a letter or digit.');
+  const r=spawnSync(c.cmd,[...c.pre,...composeArgs(dir,env),...args],{cwd:dir,stdio:'inherit',windowsHide:true});
   if(r.status!==0)fail(`"${[c.cmd,...c.pre,...args].join(' ')}" failed (exit ${r.status}).`);
 }
 
@@ -111,6 +124,11 @@ function configureEmbedder(dir,opt){
 function init(dir,opt){
   const existing=existsSync(dir)&&readdirSync(dir).length>0;
   if(existing&&!existsSync(join(dir,MARK)))fail(`${dir} is not empty and was not created by "heurchain init". Choose an empty or new directory.`);
+  if(opt.project!==undefined){
+    if(!PROJECT_RE.test(opt.project))fail('--project must be lowercase letters, digits, "-" or "_", starting with a letter or digit.');
+    // Never rename an existing stack: its data is in volumes named after the old project.
+    if(existsSync(envPath(dir))){const current=projectOf(readEnv(dir));if(opt.project!==current)fail(`${dir} already uses Compose project "${current}". Changing it would start the stack on new, empty volumes, so init does not do it; nothing was changed. To move it deliberately, see HEURCHAIN_PROJECT in deploy/.env.example.`);}
+  }
   mkdirSync(dir,{recursive:true});
   // Keep user-owned files across upgrades; everything else is replaced by this version.
   const kept={};for(const f of KEEP)if(existsSync(join(dir,f)))kept[f]=readFileSync(join(dir,f));
@@ -125,15 +143,18 @@ function init(dir,opt){
     let text=readFileSync(join(dir,'deploy','.env.example'),'utf8');
     text=text.replace(/^ADMIN_USER=.*$/m,'ADMIN_USER=admin').replace(/^ADMIN_PASS=.*$/m,'ADMIN_PASS='+randomBytes(24).toString('base64url'));
     if(opt.port){if(!/^[0-9]{2,5}$/.test(opt.port))fail('--port must be a port number.');text=setEnv(text,'HEURCHAIN_PORT',opt.port);}
+    if(opt.project)text=setEnv(text,'HEURCHAIN_PROJECT',opt.project);
     writeFileSync(envPath(dir),text,{mode:0o600});try{chmodSync(envPath(dir),0o600);}catch{}
     created=true;
   }
   const embedder=opt.embedder?configureEmbedder(dir,opt):(readEnv(dir).HEURCHAIN_EMBEDDER||'bundled');
   writeFileSync(join(dir,MARK),JSON.stringify({package:'heurchain',version:VERSION,updated_at:new Date().toISOString()},null,2)+'\n');
-  const port=readEnv(dir).HEURCHAIN_PORT||'8080';
+  const finalEnv=readEnv(dir),port=finalEnv.HEURCHAIN_PORT||'8080',project=projectOf(finalEnv);
   console.log(`HeurChain ${VERSION} ${existing?'updated':'unpacked'} in ${dir}`);
   console.log(created?`  deploy/.env created with a random admin password (mode 0600; it is not printed).`:`  deploy/.env kept.`);
   console.log(`  embedder: ${embedder}${embedder==='bundled'?' (Ollama in the stack)':''}`);
+  console.log(`  Compose project: ${project}`);
+  if(project!==DEFAULT_PROJECT&&port==='8080')console.log('  This stack uses port 8080, like a default install; give it its own port (HEURCHAIN_PORT in deploy/.env) to run both at once.');
   if(opt.embedder&&existing)console.log('  Changing the embedder of a store that already holds memories leaves their vectors in the old model\'s space; re-store them or start a new store.');
   if(existsSync(join(dir,'deploy','broker.yaml.new')))console.log('  deploy/broker.yaml kept; this version\'s default is in deploy/broker.yaml.new.');
   console.log(`\nNext:\n  npx heurchain up ${dir}\n  npx heurchain tenant ${dir} --name "My team" --email me@example.com\n  npx heurchain connect --client claude --tenant <tenant_id> --url http://127.0.0.1:${port} --apply`);
@@ -166,7 +187,7 @@ async function hostOllamaModel(dir){
 
 async function main(){
   const [command,...rest]=process.argv.slice(2);
-  if(!command||['-h','--help','help'].includes(command)){console.log(readFileSync(fileURLToPath(import.meta.url),'utf8').split('\n').slice(1,21).map(l=>l.replace(/^\/\/ ?/,'')).join('\n'));return;}
+  if(!command||['-h','--help','help'].includes(command)){console.log(readFileSync(fileURLToPath(import.meta.url),'utf8').split('\n').slice(1,22).map(l=>l.replace(/^\/\/ ?/,'')).join('\n'));return;}
   if(['-v','--version'].includes(command)){console.log(VERSION);return;}
   if(Number(process.versions.node.split('.')[0])<20)fail('Node 20 or later is required.');
   if(command==='connect'){
@@ -180,16 +201,16 @@ async function main(){
     if(embedder==='host-ollama')await hostOllamaModel(dir);
     // Without --build, Compose pulls the prebuilt broker image and builds from
     // source only if it cannot be pulled.
-    run(c,dir,opt.build?['up','-d','--build']:['up','-d']);
-    if(embedder==='bundled')run(c,dir,['exec','-T','ollama','ollama','pull',DEFAULT_MODEL]);
+    run(c,dir,env,opt.build?['up','-d','--build']:['up','-d']);
+    if(embedder==='bundled')run(c,dir,env,['exec','-T','ollama','ollama','pull',DEFAULT_MODEL]);
     const ready=await waitReady(baseUrl(env));
     console.log(`HeurChain is ready at ${baseUrl(env)} (${JSON.stringify(ready)}).\nNext: npx heurchain tenant ${dir} --name "My team" --email me@example.com`);
     return;
   }
-  if(command==='down'){run(compose(),dir,['down']);return;}
+  if(command==='down'){const env=readEnv(dir);run(compose(),dir,env,['down']);return;}
   if(command==='status'){
     const env=readEnv(dir),base=baseUrl(env);
-    try{const h=await (await fetch(base+'/health',{signal:AbortSignal.timeout(5000)})).json();console.log(JSON.stringify({url:base,embedder:env.HEURCHAIN_EMBEDDER||'bundled',...h}));}
+    try{const h=await (await fetch(base+'/health',{signal:AbortSignal.timeout(5000)})).json();console.log(JSON.stringify({url:base,project:projectOf(env),embedder:env.HEURCHAIN_EMBEDDER||'bundled',...h}));}
     catch{fail(`no broker answered at ${base}. Start it with: npx heurchain up ${dir}`);}
     return;
   }
