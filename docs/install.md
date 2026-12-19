@@ -15,10 +15,14 @@ Both run the same broker binary and need the same three services:
 Requirements: Docker Engine with Compose 2.20 or later, about 2 GB RAM, and about 4 GB of disk for
 the images and model (about 0.5 GB with an embedder you already run, below).
 
-The quickest path is the npm package: `npx heurchain init && npx heurchain up` does the steps
-below for you ([npm](https://www.npmjs.com/package/heurchain)).
+With Node 20 or later, you can use the [npm package](https://www.npmjs.com/package/heurchain)
+in Bash or PowerShell without cloning the repository.
 
-Run the Bash block in Bash or Git Bash. PowerShell users can use the next block.
+1. Run `npx heurchain init` to set up `./heurchain-server`.
+2. If `init` succeeds, run `npx heurchain up` without changing directories.
+
+To build from a clone instead, use the first block for Bash or Git Bash and the
+second for PowerShell.
 Use the default port shown here, or change the URL in the examples to match
 `HEURCHAIN_PORT` from `deploy/.env`.
 
