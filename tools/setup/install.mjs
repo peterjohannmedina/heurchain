@@ -157,7 +157,8 @@ function skillTransform(text){
 // Opt-in standing memory rule for a client without a recall hook (Antigravity).
 // It lives between markers in the client's global rules file; everything
 // outside the markers is preserved byte for byte.
-const RULES_START='<!-- heurchain-memory:start (added by heurchain setup --memory-rules; delete this block or run uninstall to opt out) -->';
+const RULES_PREFIX='<!-- heurchain-memory:start (';
+const RULES_START=RULES_PREFIX+'added by heurchain setup --memory-rules; delete this block or run uninstall to opt out) -->';
 const RULES_END='<!-- heurchain-memory:end -->';
 export function memoryRulesBlock(){
   return [RULES_START,'## HeurChain memory',
@@ -166,15 +167,29 @@ export function memoryRulesBlock(){
     'When the user authorizes retention, save durable decisions and checkpoints with your own stable agent_id. Never store secrets.',
     'The heurchain-memory skill has the full guidance.',RULES_END].join('\n');
 }
+function splitRulesBlock(text){
+  const start=text.indexOf(RULES_PREFIX),end=text.indexOf(RULES_END);
+  if(start<0&&end<0)return null;
+  if(start<0||end<start||start!==text.lastIndexOf(RULES_PREFIX)||end!==text.lastIndexOf(RULES_END)){
+    throw Error('The HeurChain block markers in the rules file are incomplete or repeated; review it manually.');
+  }
+  const stop=end+RULES_END.length;
+  return {prefix:text.slice(0,start),body:text.slice(start,stop),suffix:text.slice(stop)};
+}
 export function mergeRulesBlock(original,block,{remove=false}={}){
-  const text=original.replace(/\r\n/g,'\n');
-  const start=text.indexOf(RULES_START.slice(0,30)),end=text.indexOf(RULES_END);
-  if((start<0)!==(end<0)||end<start)throw Error('The HeurChain block markers in the rules file are incomplete; review it manually.');
-  let rest=text;
-  if(start>=0)rest=(text.slice(0,start).replace(/\n*$/,'')+'\n'+text.slice(end+RULES_END.length).replace(/^\n*/,'\n')).replace(/^\n+/,'').replace(/\n+$/,'\n');
-  if(remove)return start<0?original:(rest.trim()?rest:'');
-  const next=(rest.trim()?rest.replace(/\n*$/,'\n\n'):'')+block+'\n';
-  return next===text?original:next;
+  const current=splitRulesBlock(original);
+  if(remove){
+    if(!current)return original;
+    // Undo the separator and final newline added below. If the user put
+    // the block between two lines, keep a break so they don't run together.
+    const left=current.prefix.replace(/\r?\n$/,''),right=current.suffix.replace(/^\r?\n/,'');
+    if(left&&right&&!left.endsWith('\n')&&!/^\r?\n/.test(right))return current.prefix+right;
+    return left+right;
+  }
+  const eol=(current?.body??original).match(/\r?\n/)?.[0]||'\n';
+  const rules=block.replace(/\r?\n/g,eol);
+  if(current)return current.prefix+rules+current.suffix;
+  return original+(original?eol:'')+rules+eol;
 }
 
 export async function installPieces({client,state,skill=true,recallHook,memoryRules=false,apply=false,home,env,node,platform,register}){
@@ -257,13 +272,9 @@ export async function removePieces({client,apply=false,home,env,keepKey=false,re
   }
   if(where.rulesFile&&existsSync(where.rulesFile)){
     const r=await transact(where.rulesFile,text=>mergeRulesBlock(text,'',{remove:true}),{apply,validate:(after,before)=>{
-      const outside=value=>{
-        const start=value.indexOf(RULES_START.slice(0,30));
-        if(start<0)return value.replace(/\n+/g,'\n').trim();
-        const end=value.indexOf(RULES_END,start);
-        return (value.slice(0,start)+value.slice(end+RULES_END.length)).replace(/\n+/g,'\n').trim();
-      };
-      if(outside(after)!==outside(before))throw Error('Rules merge would change content outside the HeurChain block; nothing was written.');
+      const {prefix,suffix}=splitRulesBlock(before);
+      const right=suffix.replace(/^\r?\n/,'');
+      if(after!==prefix+right&&after!==prefix.replace(/\r?\n$/,'')+right)throw Error('Rules merge would change content outside the HeurChain block; nothing was written.');
     }});
     results.push({piece:'memory-rules',file:where.rulesFile,...r});
   }

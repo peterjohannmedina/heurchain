@@ -267,6 +267,51 @@ test('Copilot: portable MCP and skill preserve an existing hook file', async () 
   }finally{await rm(home,{recursive:true,force:true});}
 });
 
+test('Antigravity: appending and removing the memory rule preserves the original bytes', () => {
+  const block=memoryRulesBlock();
+  for(const original of ['', 'No final newline', 'First\n\nLast\n', '\r\n  \r\n', '# Rules\r\n\r\nKeep this.\r\n\r\n', '\uFEFF# Rules\r\n\nMixed endings\n']){
+    assert.equal(mergeRulesBlock(original,'',{remove:true}),original);
+    const installed=mergeRulesBlock(original,block);
+    assert.ok(installed.startsWith(original));
+    if(original.includes('\r\n'))assert.ok(installed.includes(block.replaceAll('\n','\r\n')));
+    assert.equal(mergeRulesBlock(installed,block),installed);
+    assert.equal(mergeRulesBlock(installed,'',{remove:true}),original);
+  }
+});
+
+test('Antigravity: update the marked block in place between user rules', () => {
+  const before='\n# Personal rules\n\n',after='\n\n# Team rules\n\nKeep this.\n\n';
+  const block=memoryRulesBlock(),installed=before+block+after;
+  assert.equal(mergeRulesBlock(installed,block),installed);
+  const old=block.replace('## HeurChain memory','## Earlier version');
+  assert.equal(mergeRulesBlock(before+old+after,block),installed);
+  assert.equal(mergeRulesBlock('One\n'+block+'\nTwo','',{remove:true}),'One\nTwo');
+});
+
+test('Antigravity: do not guess which text to replace or remove with ambiguous markers', () => {
+  const block=memoryRulesBlock(),start=block.split('\n')[0],end=block.split('\n').at(-1);
+  for(const text of [start,end,end+'\n'+start,start+'\nUser rules\n'+block,block+'\n'+block]){
+    assert.throws(()=>mergeRulesBlock(text,block),/block markers/);
+    assert.throws(()=>mergeRulesBlock(text,'',{remove:true}),/block markers/);
+  }
+});
+
+test('Antigravity: uninstall removes the memory rule from a CRLF file with later edits', async () => {
+  const {home,env}=await profile();
+  try{
+    const client='antigravity',where=locations(client,{home,env});
+    const before='# Personal rules\r\n\r\nKeep this.\r\n',after='\r\n# Team rules\r\n\r\nKeep this too.\r\n';
+    const block=memoryRulesBlock().replaceAll('\n','\r\n');
+    await mkdir(dirname(where.rulesFile),{recursive:true});
+    const original=before+'\r\n'+block+'\r\n'+after;
+    await writeFile(where.rulesFile,original);
+    await removePieces({client,home,env,apply:false});
+    assert.equal(await readFile(where.rulesFile,'utf8'),original);
+    await removePieces({client,home,env,apply:true});
+    assert.equal(await readFile(where.rulesFile,'utf8'),before+after);
+  }finally{await rm(home,{recursive:true,force:true});}
+});
+
 test('Antigravity: stdio bridge, marked memory rule, repeat and uninstall', async () => {
   const {home,env}=await profile();
   try{
