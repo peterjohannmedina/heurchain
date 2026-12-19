@@ -71,8 +71,10 @@ HEURCHAIN_EMBEDDER_COMPOSE=compose.no-embedder.yaml
 ```
 
 and point `embed:` in `deploy/broker.yaml` at it. This skips the bundled Ollama download and
-startup. The broker still requests embeddings. `npx heurchain init --embedder host-ollama`
-or `--embedder openai` writes both settings.
+startup. The broker still requests embeddings. For host Ollama, the npm command
+`npx heurchain init --embedder host-ollama` writes both settings. For an OpenAI-compatible
+server, run `npx heurchain init` with `--embedder openai`, `--embed-url` (the full
+embeddings URL) and `--embed-model` (the model name).
 
 - **Ollama on the host:** `provider: ollama`, `ollama_url: "http://host.docker.internal:11434"`
   (the broker container resolves `host.docker.internal` to the host), then
