@@ -52,7 +52,7 @@ jobs:
           if [ -n "$unformatted" ]; then
             echo "::error::these files need gofmt -w:"
             echo "$unformatted"
-            gofmt -d $unformatted
+            gofmt -d .
             exit 1
           fi
 
