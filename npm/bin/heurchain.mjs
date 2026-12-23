@@ -58,6 +58,9 @@ const baseUrl=env=>`http://127.0.0.1:${env.HEURCHAIN_PORT||'8080'}`;
 export const DEFAULT_PROJECT='heurchain';
 export const PROJECT_RE=/^[a-z0-9][a-z0-9_-]*$/;
 export const projectOf=env=>env.HEURCHAIN_PROJECT||DEFAULT_PROJECT;
+// Compose prefers shell variables to deploy/.env, so a HEURCHAIN_PROJECT left in the
+// shell would send a default install's commands to another stack. Pin the file's value.
+export const composeEnv=(env,shell=process.env)=>({...shell,HEURCHAIN_PROJECT:projectOf(env)});
 export function composeArgs(dir,env){
   const file=join(dir,'deploy','compose.yaml'),p=env.HEURCHAIN_PROJECT;
   return p?['-f',file,'-p',p]:['-f',file];
@@ -89,7 +92,7 @@ function compose(){
 }
 function run(c,dir,env,args){
   if(env.HEURCHAIN_PROJECT&&!PROJECT_RE.test(env.HEURCHAIN_PROJECT))fail('HEURCHAIN_PROJECT in deploy/.env must be lowercase letters, digits, "-" or "_", starting with a letter or digit.');
-  const r=spawnSync(c.cmd,[...c.pre,...composeArgs(dir,env),...args],{cwd:dir,stdio:'inherit',windowsHide:true});
+  const r=spawnSync(c.cmd,[...c.pre,...composeArgs(dir,env),...args],{cwd:dir,env:composeEnv(env),stdio:'inherit',windowsHide:true});
   if(r.status!==0)fail(`"${[c.cmd,...c.pre,...args].join(' ')}" failed (exit ${r.status}).`);
 }
 
@@ -196,6 +199,7 @@ async function main(){
   }
   const {pos,opt}=parse(rest),dir=dirOf(pos);
   if(command==='init')return init(dir,opt);
+  if(opt.project!==undefined)fail(`--project is only for init; nothing was done. ${command} uses the project of the server directory, so pass that directory instead: npx heurchain ${command} DIR`);
   if(command==='up'){
     const env=readEnv(dir),c=compose(),embedder=env.HEURCHAIN_EMBEDDER||'bundled';
     if(embedder==='host-ollama')await hostOllamaModel(dir);

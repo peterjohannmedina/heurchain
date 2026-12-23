@@ -1,7 +1,7 @@
 // node --test npm/test/  (not shipped in the package)
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {readFileSync,writeFileSync,mkdtempSync,mkdirSync,cpSync,copyFileSync,existsSync,rmSync} from 'node:fs';
+import {readFileSync,writeFileSync,mkdtempSync,mkdirSync,cpSync,copyFileSync,existsSync,rmSync,linkSync,symlinkSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {spawnSync} from 'node:child_process';
@@ -125,4 +125,49 @@ test('separate installs resolve to separate Compose projects; a default install 
   assert.match(text,/^name: \$\{HEURCHAIN_PROJECT:-heurchain\}$/m);
   writeFileSync(legacy,text.replace(/^name: .*$/m,'name: heurchain'));
   assert.deepEqual(config(old,['-f',file]),config(old,['-f',legacy]));
+});
+
+// A stand-in for docker: this Node binary under that name, with a preloaded script that
+// records its arguments and project variable and exits. No real Compose command runs.
+function stubDocker(t,root){
+  const bin=join(root,'stub'),log=join(root,'docker.log'),preload=join(root,'stub.cjs');
+  mkdirSync(bin);
+  if(process.platform==='win32'){
+    const exe=join(bin,'docker.exe');
+    try{linkSync(process.execPath,exe);}catch{copyFileSync(process.execPath,exe);}
+  }else symlinkSync(process.execPath,join(bin,'docker'));
+  writeFileSync(preload,`if(/^docker(\\.exe)?$/.test(require('node:path').basename(process.argv0))){
+  require('node:fs').appendFileSync(${JSON.stringify(log)},JSON.stringify({args:process.argv.slice(2),project:process.env.HEURCHAIN_PROJECT})+'\\n');
+  process.exit(0);
+}`);
+  const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>k.toUpperCase()!=='PATH'));
+  Object.assign(env,{PATH:bin+(process.platform==='win32'?';':':')+(process.env.PATH||''),NODE_OPTIONS:`--require ${JSON.stringify(preload.replaceAll('\\','/'))}`});
+  return {
+    cli:(args,extra={})=>spawnSync(process.execPath,[join(root,'pkg','bin','heurchain.mjs'),...args],{cwd:root,encoding:'utf8',timeout:60000,env:{...env,...extra}}),
+    // Compose calls since the last look, without the version probe.
+    calls:()=>{const all=existsSync(log)?readFileSync(log,'utf8').trim().split('\n').map(l=>JSON.parse(l)):[];rmSync(log,{force:true});return all.filter(c=>c.args.at(-1)!=='version');},
+  };
+}
+
+test('only init accepts --project; other commands stop before acting on the default stack', t => {
+  const {root,cli}=fixture(t);
+  assert.equal(cli('init').status,0); // ./heurchain-server, the default directory
+  const stub=stubDocker(t,root);
+  for(const command of ['up','down','status','tenant']){
+    const r=stub.cli([command,'--project','hc-b']);
+    assert.equal(r.status,1,command);
+    assert.match(r.stderr,/--project is only for init/,command);
+    assert.deepEqual(stub.calls(),[],command);
+  }
+});
+
+test('a HEURCHAIN_PROJECT in the shell does not redirect a stack', t => {
+  const {root,cli}=fixture(t),old=join(root,'old'),b=join(root,'b');
+  assert.equal(cli('init',old).status,0);
+  assert.equal(cli('init',b,'--project','hc-b','--port','18081').status,0);
+  const stub=stubDocker(t,root),file=d=>join(d,'deploy','compose.yaml');
+  assert.equal(stub.cli(['down',old],{HEURCHAIN_PROJECT:'hc-b'}).status,0);
+  assert.deepEqual(stub.calls(),[{args:['-f',file(old),'down'],project:'heurchain'}]);
+  assert.equal(stub.cli(['down',b],{HEURCHAIN_PROJECT:'heurchain'}).status,0);
+  assert.deepEqual(stub.calls(),[{args:['-f',file(b),'-p','hc-b','down'],project:'hc-b'}]);
 });
