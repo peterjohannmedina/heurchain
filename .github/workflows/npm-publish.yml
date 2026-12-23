@@ -7,6 +7,9 @@
 #
 # Release flow: bump "version" in npm/package.json on master, then publish a
 # GitHub release whose tag is npm-v<version> (e.g. npm-v2.0.1).
+#
+# The package carries the broker source and the setup tools, so the Go checks, the
+# setup tests and the packed-install smoke test must pass on the same commit first.
 name: npm publish
 
 on:
@@ -27,7 +30,27 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  go:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.release.tag_name, 'npm-v')
+    permissions:
+      contents: read
+    uses: ./.github/workflows/broker-go.yml
+
+  setup:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.release.tag_name, 'npm-v')
+    permissions:
+      contents: read
+    uses: ./.github/workflows/agent-setup-tests.yml
+
+  bundle:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.release.tag_name, 'npm-v')
+    permissions:
+      contents: read
+    uses: ./.github/workflows/npm-bundle-smoke.yml
+
+  # Skipped automatically unless every gate succeeded.
   publish:
+    needs: [go, setup, bundle]
     if: github.event_name == 'workflow_dispatch' || startsWith(github.event.release.tag_name, 'npm-v')
     runs-on: ubuntu-latest
     environment: npm

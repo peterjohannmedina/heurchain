@@ -18,6 +18,7 @@ on:
       - "deploy/**"
       - ".github/workflows/selfhost-smoke.yml"
       - ".github/scripts/vault-roundtrip.sh"
+  workflow_call: # broker-image.yml publishes only if this passes
   workflow_dispatch:
 
 permissions:

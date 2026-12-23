@@ -1,0 +1,71 @@
+# Go checks for the broker: gofmt, go vet and the unit tests (with the race
+# detector). The tests use an in-memory Redis and SQLite, so no services,
+# secrets or network beyond the Go module download are needed.
+#
+# broker-image.yml and npm-publish.yml call this workflow and publish only if it
+# passes.
+name: broker go checks
+
+on:
+  pull_request:
+    paths:
+      - "broker/**"
+      - "CHANGELOG.md" # read by TestChangelogDocumentsCurrentVersion
+      - ".github/workflows/broker-go.yml"
+  push:
+    branches: [master]
+    paths:
+      - "broker/**"
+      - "CHANGELOG.md" # read by TestChangelogDocumentsCurrentVersion
+      - ".github/workflows/broker-go.yml"
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # github.workflow is the caller's name in a called run, so a standalone run on
+  # master cannot cancel the run that gates a publish.
+  group: broker-go-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: broker
+    env:
+      # Test with the Go version setup-go installs from go.mod, not a newer
+      # toolchain fetched on demand.
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: broker/go.mod
+          cache-dependency-path: broker/go.sum
+
+      - name: Go version
+        run: go version
+
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "::error::these files need gofmt -w:"
+            echo "$unformatted"
+            gofmt -d .
+            exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test (race detector)
+        run: go test -race ./...
