@@ -27,8 +27,8 @@ func TestRankScanScoresEqualInstantsEqually(t *testing.T) {
 		}
 	}
 	h, n, err := scanActivations(ctx, rdb, "t1", 205)
-	if err != nil || n != 205 || len(h) != 205 {
-		t.Fatalf("scan: %v, count %d, retained %d", err, n, len(h))
+	if err != nil || n.dated != 205 || len(h) != 205 {
+		t.Fatalf("scan: %v, count %+v, retained %d", err, n, len(h))
 	}
 	for _, c := range h {
 		if c.activation != h[0].activation {
@@ -47,8 +47,8 @@ func TestRankScanOrdersDatesBeyondDurationRange(t *testing.T) {
 		}
 	}
 	h, n, err := scanActivations(ctx, rdb, "t1", 1)
-	if err != nil || n != 2 || len(h) != 1 || h[0].docID != "z-older" {
-		t.Fatalf("got %v count %d err %v, want older record", h, n, err)
+	if err != nil || n.dated != 2 || len(h) != 1 || h[0].docID != "z-older" {
+		t.Fatalf("got %v count %+v err %v, want older record", h, n, err)
 	}
 }
 
