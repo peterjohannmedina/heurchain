@@ -277,14 +277,20 @@ That SQLite path is for a native install. On Compose the database is inside the
 three stores out, and run `sqlite3` on the copy:
 
 ```bash
-mkdir backup && chmod 700 backup    # holds every memory and the API key hashes
-docker compose -f deploy/compose.yaml stop
-docker compose -f deploy/compose.yaml cp redis:/data backup/redis-data
-docker compose -f deploy/compose.yaml cp broker:/var/lib/heurchain backup/broker-data
-docker compose -f deploy/compose.yaml cp qdrant:/qdrant/storage backup/qdrant-data
+BACKUP="heurchain-backup-$(date +%Y%m%d-%H%M%S)"   # a new directory for every backup
+mkdir -m 700 "$BACKUP" &&                          # it holds every memory and the API key hashes
+  docker compose -f deploy/compose.yaml stop &&
+  docker compose -f deploy/compose.yaml cp redis:/data "$BACKUP/redis-data" &&
+  docker compose -f deploy/compose.yaml cp broker:/var/lib/heurchain "$BACKUP/broker-data" &&
+  docker compose -f deploy/compose.yaml cp qdrant:/qdrant/storage "$BACKUP/qdrant-data" &&
+  sqlite3 "$BACKUP/broker-data/broker.db" ".backup '$BACKUP/broker-backup.db'" &&
+  echo "Backup complete: $BACKUP"
 docker compose -f deploy/compose.yaml start
-sqlite3 backup/broker-data/broker.db ".backup backup/broker-backup.db"
 ```
+
+Keep the backup only if it printed `Backup complete`. Always copy into a new directory: when
+the target already exists, `docker compose cp` puts the new copy inside it and leaves the old
+files where a restore would read them.
 
 Back up the `qdrant-data` volume (Qdrant's storage directory on a native install) at the
 same time. The broker does not rebuild lost Qdrant data. Redis marks each record as already
@@ -332,7 +338,7 @@ broker port.
 
    ```bash
    DRILL=/tmp/heurchain-restore-drill
-   mkdir "$DRILL"      # fails if a previous drill was not cleaned up
+   mkdir -m 700 "$DRILL"   # fails if a previous drill was not cleaned up
    cp -r /path/to/backup/redis-data "$DRILL/redis-data"
    cp /path/to/backup/broker-backup.db "$DRILL/broker.db"
    ```
