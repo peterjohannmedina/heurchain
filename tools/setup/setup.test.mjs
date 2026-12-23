@@ -85,6 +85,16 @@ test('hook: truncation keeps the limit and never leaves part of an escape', () =
   }
 });
 
+test('hook: truncation never splits a surrogate pair', () => {
+  // Half of a pair is written as a lone \ud83d escape, which strict JSON parsers reject.
+  for(const lead of ['','x']){
+    const ctx=formatContext([{id:'r',text:lead+'\u{1F600}'.repeat(900)}],{maxChars:2000});
+    assert.ok(ctx.isWellFormed(),`lead ${JSON.stringify(lead)}`);
+    assert.ok(ctx.length<=2000);
+    assert.match(ctx,/\u{1F600}…\n<\/heurchain-recall>$/u);
+  }
+});
+
 test('hook: the notice says that angle brackets are shown escaped', () => {
   const ctx=formatContext([{id:'r1',text:'git log A..B > out.txt; Map<String,int>'}],{maxChars:4000});
   const [,notice,row]=ctx.split('\n');

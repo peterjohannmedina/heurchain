@@ -91,8 +91,8 @@ export function formatContext(rows, {maxChars}) {
     const line = `[${inert(row.id)}${row.agent_id ? ' by ' + inert(row.agent_id) : ''}${/^\d{4}-\d{2}-\d{2}$/.test(date) ? ' · ' + date : ''}] ${inert(row.text)}`;
     const room = maxChars - header.length - footer.length - body.length - 1;
     if (room < 80) break;
-    // Cut after escaping so the limit holds; drop an escape the cut left incomplete.
-    body += (line.length > room ? line.slice(0, room - 1).replace(/&(?:[lg]t?)?$/, '') + '…' : line) + '\n';
+    // Cut after escaping so the limit holds; drop an escape or surrogate pair the cut left incomplete.
+    body += (line.length > room ? line.slice(0, room - 1).replace(/(?:&(?:[lg]t?)?|[\uD800-\uDBFF])$/, '') + '…' : line) + '\n';
   }
   return body ? header + body + footer : '';
 }
