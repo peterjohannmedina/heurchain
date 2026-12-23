@@ -161,6 +161,53 @@ test('only init accepts --project; other commands stop before acting on the defa
   }
 });
 
+test('a mistyped option or extra argument never falls back to the default stack', t => {
+  const {root,cli}=fixture(t),b=join(root,'b');
+  assert.equal(cli('init','--port','18079').status,0); // ./heurchain-server, the default directory
+  assert.equal(cli('init',b,'--project','hc-b','--port','18081').status,0);
+  const stub=stubDocker(t,root);
+  for(const command of ['down','up','status','tenant'])for(const [args,message] of [
+    [['--project=hc-b',b],/--project is only for init/],
+    [['--projct','hc-b'],/unknown option --projct/],
+    [['--projct=hc-b',b],/unknown option --projct/],
+    [['-p','hc-b'],/unknown option -p/],
+    [[b,'other'],/takes one directory/],
+  ]){
+    const r=stub.cli([command,...args]),label=[command,...args].join(' ');
+    assert.equal(r.status,1,label);
+    assert.match(r.stderr,message,label);
+    assert.deepEqual(stub.calls(),[],label);
+  }
+  const c=join(root,'c');
+  for(const args of [['--projct=hc-c',c],[c,'--project='],[c,'--port',''],[c,'--port']]){
+    const r=cli('init',...args);
+    assert.equal(r.status,1,args.join(' '));
+    assert.match(r.stderr,/unknown option|missing value/);
+    assert.ok(!existsSync(c));
+  }
+  assert.equal(cli('init','--project=hc-c','--port=18082',c).status,0);
+  assert.equal(envOf(c).HEURCHAIN_PROJECT,'hc-c','init accepts --key=value');
+  assert.equal(envOf(c).HEURCHAIN_PORT,'18082');
+  assert.equal(cli('constructor').status,1);
+});
+
+test('a project line only Compose can read is refused, not taken for the default stack', t => {
+  const {root,cli}=fixture(t),dir=join(root,'x'),file=join(dir,'deploy','.env');
+  assert.equal(cli('init',dir,'--port','18079').status,0);
+  const stub=stubDocker(t,root),before=readFileSync(file,'utf8');
+  for(const line of ['export HEURCHAIN_PROJECT=hc-x',' HEURCHAIN_PROJECT=hc-x','HEURCHAIN_PROJECT = hc-x','HEURCHAIN_PROJECT: hc-x','heurchain_project=hc-x']){
+    writeFileSync(file,before+line+'\n');
+    for(const command of ['down','up','status','init']){
+      const r=stub.cli([command,dir]);
+      assert.equal(r.status,1,command+': '+line);
+      assert.match(r.stderr,/plain HEURCHAIN_PROJECT=name line/,command+': '+line);
+      assert.deepEqual(stub.calls(),[],command+': '+line);
+    }
+  }
+  writeFileSync(file,before+'# export HEURCHAIN_PROJECT=hc-x\n');
+  assert.equal(stub.cli(['down',dir]).status,0,'a comment is fine');
+});
+
 test('a HEURCHAIN_PROJECT in the shell does not redirect a stack', t => {
   const {root,cli}=fixture(t),old=join(root,'old'),b=join(root,'b');
   assert.equal(cli('init',old).status,0);

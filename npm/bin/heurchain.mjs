@@ -35,20 +35,38 @@ const EMBEDDERS=['bundled','host-ollama','openai'];
 const DEFAULT_MODEL='nomic-embed-text';
 
 function fail(message,code=1){console.error('heurchain: '+message);process.exit(code);}
-function parse(argv){
+// Options of each command. Anything else stops before the command does anything: a mistyped
+// option must not take the directory as its value and leave the default stack as the target.
+const OPTIONS={
+  init:['port','embedder','project','ollama-url','embed-url','embed-model'],
+  up:['build'],down:[],status:['json'],tenant:['name','email','json'],
+};
+const FLAGS=['json','build'];
+function parse(command,argv){
   const pos=[],opt={};
   for(let i=0;i<argv.length;i++){
     const a=argv[i];
-    if(a.startsWith('--')){const k=a.slice(2);if(['json','build'].includes(k))opt[k]=true;else{if(argv[i+1]===undefined||argv[i+1].startsWith('--'))fail('missing value for '+a);opt[k]=argv[++i];}}
-    else pos.push(a);
+    if(!a.startsWith('-')){pos.push(a);continue;}
+    const eq=a.indexOf('='),name=eq<0?a:a.slice(0,eq),k=name.slice(2);
+    if(name==='--project'&&command!=='init')fail(`--project is only for init; nothing was done. ${command} uses the project of the server directory, so pass that directory instead: npx heurchain ${command} DIR`);
+    if(!name.startsWith('--')||!OPTIONS[command].includes(k))fail(`unknown option ${name} for ${command}; nothing was done. Run "npx heurchain --help".`);
+    if(FLAGS.includes(k)){if(eq>=0)fail(name+' takes no value.');opt[k]=true;continue;}
+    const value=eq>=0?a.slice(eq+1):argv[i+1]?.startsWith('--')?undefined:argv[++i];
+    if(!value)fail('missing value for '+name);
+    opt[k]=value;
   }
+  if(pos.length>1)fail(`${command} takes one directory, got: ${pos.join(' ')}. Nothing was done.`);
   return {pos,opt};
 }
 const dirOf=pos=>resolve(pos[0]||'heurchain-server');
 const envPath=dir=>join(dir,'deploy','.env');
 function readEnv(dir){
   if(!existsSync(envPath(dir)))fail(`${envPath(dir)} not found. Run "heurchain init ${dir}" first.`);
-  return Object.fromEntries(readFileSync(envPath(dir),'utf8').split(/\r?\n/).filter(l=>/^[A-Z_][A-Z0-9_]*=/.test(l)).map(l=>[l.slice(0,l.indexOf('=')),l.slice(l.indexOf('=')+1)]));
+  const lines=readFileSync(envPath(dir),'utf8').split(/\r?\n/);
+  // Compose also reads "export KEY=", "KEY = value", "KEY: value" and, on Windows, "key=value"; this reader does not.
+  // Refuse those for the project, or the CLI would act on another stack than the file names.
+  if(lines.some(l=>/^\s*(export\s+)?HEURCHAIN_PROJECT\s*[=:]/i.test(l)&&!l.startsWith('HEURCHAIN_PROJECT=')))fail(`write the project in ${envPath(dir)} as a plain HEURCHAIN_PROJECT=name line, in capitals, without "export" or extra spaces; nothing was done.`);
+  return Object.fromEntries(lines.filter(l=>/^[A-Z_][A-Z0-9_]*=/.test(l)).map(l=>[l.slice(0,l.indexOf('=')),l.slice(l.indexOf('=')+1)]));
 }
 const baseUrl=env=>`http://127.0.0.1:${env.HEURCHAIN_PORT||'8080'}`;
 // Compose project: deploy/compose.yaml takes its name from HEURCHAIN_PROJECT (default
@@ -132,6 +150,7 @@ function init(dir,opt){
     // Never rename an existing stack: its data is in volumes named after the old project.
     if(existsSync(envPath(dir))){const current=projectOf(readEnv(dir));if(opt.project!==current)fail(`${dir} already uses Compose project "${current}". Changing it would start the stack on new, empty volumes, so init does not do it; nothing was changed. To move it deliberately, see HEURCHAIN_PROJECT in deploy/.env.example.`);}
   }
+  if(existsSync(envPath(dir)))readEnv(dir); // refuses an unreadable project before anything is copied
   mkdirSync(dir,{recursive:true});
   // Keep user-owned files across upgrades; everything else is replaced by this version.
   const kept={};for(const f of KEEP)if(existsSync(join(dir,f)))kept[f]=readFileSync(join(dir,f));
@@ -197,9 +216,9 @@ async function main(){
     const r=spawnSync(process.execPath,[join(PKG,'tools','setup','cli.mjs'),'connect',...rest],{stdio:'inherit'});
     process.exit(r.status??1);
   }
-  const {pos,opt}=parse(rest),dir=dirOf(pos);
+  if(!Object.hasOwn(OPTIONS,command))fail(`unknown command "${command}". Run "npx heurchain --help".`);
+  const {pos,opt}=parse(command,rest),dir=dirOf(pos);
   if(command==='init')return init(dir,opt);
-  if(opt.project!==undefined)fail(`--project is only for init; nothing was done. ${command} uses the project of the server directory, so pass that directory instead: npx heurchain ${command} DIR`);
   if(command==='up'){
     const env=readEnv(dir),c=compose(),embedder=env.HEURCHAIN_EMBEDDER||'bundled';
     if(embedder==='host-ollama')await hostOllamaModel(dir);
@@ -228,8 +247,6 @@ async function main(){
     if(!r.ok||!j.api_key)fail(`tenant creation failed (HTTP ${r.status}): ${j.error||'unknown error'}`);
     if(opt.json){console.log(JSON.stringify({tenant_id:j.tenant_id,api_key:j.api_key}));return;}
     console.log(`Tenant created. Save the API key now; it is shown only once.\n  tenant_id: ${j.tenant_id}\n  api_key:   ${j.api_key}\n\nConnect an agent (the key is read from the environment, never from arguments):\n  HEURCHAIN_API_KEY=<api_key> npx heurchain connect --client claude --tenant ${j.tenant_id} --url ${base} --apply`);
-    return;
   }
-  fail(`unknown command "${command}". Run "npx heurchain --help".`);
 }
 if(process.argv[1]&&/heurchain(\.mjs)?$/.test(process.argv[1].replaceAll('\\','/')))main();
