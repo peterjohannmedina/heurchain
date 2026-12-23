@@ -173,8 +173,8 @@ you. Follow the session protocol in AGENT_CONFIG.json.
 
 - TLS with a reverse proxy, for agents on other machines
 - A native Linux install with systemd instead of Docker
-- Backups: the Redis volume, the SQLite file and the vault directory (Qdrant can be rebuilt
-  from Redis by re-embedding)
+- Backups: the Redis volume, the SQLite file, the Qdrant volume and the vault directory. Nothing
+  rebuilds Qdrant from Redis if its data is lost
 - Upgrading from the 1.x Node edition
 
 Configuration lives in [`deploy/broker.yaml`](deploy/broker.yaml) (strict: an unknown key

@@ -272,8 +272,13 @@ Stop or quiesce the broker before taking backups so the stores reflect the same 
   `vault.path` setting is accepted for compatibility and has no effect.
 - Back up SQLite with `sqlite3 /var/lib/heurchain/broker.db ".backup broker-backup.db"`.
 
-Qdrant vectors can be rebuilt from Redis by re-embedding, but backing up the `qdrant-data`
-volume avoids that cost.
+Back up the `qdrant-data` volume (Qdrant's storage directory on a native install) at the
+same time. The broker does not rebuild lost Qdrant data. Redis marks each record as already
+indexed, so the background indexer does not queue it again, and there is no bulk reindex
+command. After a loss, keyword search still works, but search by meaning misses the affected
+memories. `/ready` does not detect this: it checks that Qdrant answers, and always reports
+`"index_coverage": "not_checked"`. Storing a memory again with the same ID and content
+indexes that one memory again.
 
 Keep the backup with a few read-only facts recorded at the same time. A restore drill
 compares the restored copy against them:
