@@ -1,6 +1,9 @@
 # Go checks for the broker: gofmt, go vet and the unit tests (with the race
 # detector). The tests use an in-memory Redis and SQLite, so no services,
 # secrets or network beyond the Go module download are needed.
+#
+# broker-image.yml and npm-publish.yml call this workflow and publish only if it
+# passes.
 name: broker go checks
 
 on:
@@ -15,14 +18,17 @@ on:
       - "broker/**"
       - "CHANGELOG.md" # read by TestChangelogDocumentsCurrentVersion
       - ".github/workflows/broker-go.yml"
+  workflow_call:
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: broker-go-${{ github.ref }}
-  cancel-in-progress: true
+  # github.workflow is the caller's name in a called run, so a standalone run on
+  # master cannot cancel the run that gates a publish.
+  group: broker-go-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   go:
