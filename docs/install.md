@@ -288,7 +288,8 @@ BACKUP="heurchain-backup-$(date +%Y%m%d-%H%M%S)" &&
 docker compose -f deploy/compose.yaml start
 ```
 
-The directory is private to you because it holds every memory and the API key hashes. A
+The directory holds every memory and the API key hashes. On Linux and macOS it is created
+readable only by you; on Windows, keep it in a folder that other users cannot open. A
 complete backup prints `Backup complete` and contains `broker-backup.db`; delete a directory
 without that file. Always copy into a new directory: when the target already exists,
 `docker compose cp` puts the new copy inside it and leaves the old files where a restore
@@ -309,10 +310,12 @@ compares the restored copy against them:
   `redis-cli` (prefix `docker compose -f deploy/compose.yaml exec redis` on Compose):
 
   ```bash
-  redis-cli SCARD "tenant:$TENANT:vecs"                                    # active
-  redis-cli --scan --pattern "tenant:$TENANT:vault:*" | wc -l              # archived
-  redis-cli --scan --pattern "tenant:$TENANT:memory:forgotten:*" | wc -l   # forgotten
+  redis-cli SCARD "tenant:$TENANT:vecs"
+  redis-cli --scan --pattern "tenant:$TENANT:vault:*" | wc -l
+  redis-cli --scan --pattern "tenant:$TENANT:memory:forgotten:*" | wc -l
   ```
+
+  They print the active, archived and forgotten counts, in that order.
 
   Don't compare `DBSIZE`. Auth-cache and rate-limit keys expire, so the total key
   count falls after a backup even though nothing was lost.
@@ -340,10 +343,13 @@ broker port.
 
    ```bash
    DRILL=/tmp/heurchain-restore-drill
-   (umask 077 && mkdir "$DRILL")   # fails if a previous drill was not cleaned up
-   cp -r /path/to/backup/redis-data "$DRILL/redis-data"
-   cp /path/to/backup/broker-backup.db "$DRILL/broker.db"
+   (umask 077 && mkdir "$DRILL") &&
+     cp -r /path/to/backup/redis-data "$DRILL/redis-data" &&
+     cp /path/to/backup/broker-backup.db "$DRILL/broker.db"
    ```
+
+   If `mkdir` reports that the directory exists, a previous drill was not cleaned up, and
+   nothing is copied. Clean up as in step 6 first.
 
 2. Start a throwaway Redis on the copy. Give it a name and a loopback port that the
    live stack does not use. Plain `docker run` keeps it outside the Compose project.
