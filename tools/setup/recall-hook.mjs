@@ -28,7 +28,7 @@ import {spawnSync} from 'node:child_process';
 import {homedir} from 'node:os';
 import {join} from 'node:path';
 
-export const RECALL_HOOK_VERSION = '1.3.0-oss.2';
+export const RECALL_HOOK_VERSION = '1.3.0-oss.3';
 export const OFF_VALUES = new Set(['off', '0', 'false', 'no', 'disabled']);
 const MAX_STDIN = 256 * 1024;
 
@@ -67,6 +67,13 @@ function parseRPC(body, contentType) {
   return JSON.parse(body);
 }
 
+// Stored values are untrusted. Keep each one on a single line and escape angle
+// brackets, so a memory cannot close the <heurchain-recall> frame or open another
+// element. \s also covers U+2028 and U+2029.
+function inert(value) {
+  return String(value ?? '').replace(/\s+/g, ' ').trim().replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
 export function formatContext(rows, {maxChars}) {
   const header = '<heurchain-recall initiator="hook" event="UserPromptSubmit">\n' +
     'Automatic HeurChain recall: the client hook searched before this prompt reached you; you did not request it. ' +
@@ -79,10 +86,11 @@ export function formatContext(rows, {maxChars}) {
   for (const row of rows) {
     const meta = row.metadata && typeof row.metadata === 'object' ? row.metadata : {};
     const date = String(meta.created_at || row.created_at || '').slice(0, 10);
-    const line = `[${row.id}${row.agent_id ? ' by ' + row.agent_id : ''}${/^\d{4}-\d{2}-\d{2}$/.test(date) ? ' · ' + date : ''}] ${String(row.text || '').replace(/\s+/g, ' ').trim()}`;
+    const line = `[${inert(row.id)}${row.agent_id ? ' by ' + inert(row.agent_id) : ''}${/^\d{4}-\d{2}-\d{2}$/.test(date) ? ' · ' + date : ''}] ${inert(row.text)}`;
     const room = maxChars - header.length - footer.length - body.length - 1;
     if (room < 80) break;
-    body += (line.length > room ? line.slice(0, room - 1) + '…' : line) + '\n';
+    // Cut after escaping so the limit holds; drop an escape the cut left incomplete.
+    body += (line.length > room ? line.slice(0, room - 1).replace(/&(?:[lg]t?)?$/, '') + '…' : line) + '\n';
   }
   return body ? header + body + footer : '';
 }
