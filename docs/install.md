@@ -272,6 +272,20 @@ Stop or quiesce the broker before taking backups so the stores reflect the same 
   `vault.path` setting is accepted for compatibility and has no effect.
 - Back up SQLite with `sqlite3 /var/lib/heurchain/broker.db ".backup broker-backup.db"`.
 
+That SQLite path is for a native install. On Compose the database is inside the
+`broker-data` volume and the broker image has no `sqlite3`, so stop the stack, copy the
+three stores out, and run `sqlite3` on the copy:
+
+```bash
+mkdir backup && chmod 700 backup    # holds every memory and the API key hashes
+docker compose -f deploy/compose.yaml stop
+docker compose -f deploy/compose.yaml cp redis:/data backup/redis-data
+docker compose -f deploy/compose.yaml cp broker:/var/lib/heurchain backup/broker-data
+docker compose -f deploy/compose.yaml cp qdrant:/qdrant/storage backup/qdrant-data
+docker compose -f deploy/compose.yaml start
+sqlite3 backup/broker-data/broker.db ".backup backup/broker-backup.db"
+```
+
 Back up the `qdrant-data` volume (Qdrant's storage directory on a native install) at the
 same time. The broker does not rebuild lost Qdrant data. Redis marks each record as already
 indexed, so the background indexer does not queue it again, and there is no bulk reindex
