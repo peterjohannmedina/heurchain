@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"testing"
 )
@@ -80,4 +81,29 @@ func TestPromoteUnscorableActiveRecordStillFails(t *testing.T) {
 		t.Fatalf("unscorable: %d %v, want 500 promotion failed", code, out)
 	}
 	requireMemoryKey(t, f.s, vecKey("t1", id), 1)
+}
+
+// A record marked as having an unknown creation time has no activation score.
+// That is a property of the record, not a server failure.
+func TestPromoteUndatedRecordIsAConflict(t *testing.T) {
+	f := newRecallFixture(t)
+	ctx := context.Background()
+	const id = "undated"
+	if err := storeVec(ctx, f.s.rdb, "t1", storedVector{
+		ID: id, Text: "undated body", Embedding: []float32{1, 0},
+		Metadata: json.RawMessage(`{}`), CreatedAtState: "unknown",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before := f.s.rdb.HGetAll(ctx, vecKey("t1", id)).Val()
+	if code, out := promoteCall(t, f, id); code != http.StatusConflict || out["error"] != errPromoteUndated.Error() {
+		t.Errorf("REST %d %v, want 409 %q", code, out, errPromoteUndated)
+	}
+	if got := callVaultMCP(t, f.s, "heurchain_promote", map[string]any{"id": id}, true); got != errPromoteUndated.Error() {
+		t.Errorf("MCP error %q, want %q", got, errPromoteUndated)
+	}
+	requireTier(t, f.s.rdb, id, true)
+	if after := f.s.rdb.HGetAll(ctx, vecKey("t1", id)).Val(); !maps.Equal(before, after) {
+		t.Errorf("refused promotion changed the record: %v -> %v", before, after)
+	}
 }

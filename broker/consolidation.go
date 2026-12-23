@@ -373,6 +373,10 @@ func RunConsolidationWorker(ctx context.Context, rdb *redis.Client, db *sql.DB, 
 	}()
 }
 
+// errPromoteUndated reports an explicit promotion of a record whose creation
+// time is unknown. It has no age, so it cannot be scored.
+var errPromoteUndated = errors.New("memory has no known creation time; promotion not evaluated")
+
 // promoteSingleDoc reads a doc, computes activation, promotes if below threshold,
 // and returns (promoted, activation, err).
 //
@@ -401,7 +405,7 @@ func promoteSingleDocOnce(ctx context.Context, rdb *redis.Client, tenantID, docI
 	}
 
 	if data["created_at_state"] == "unknown" {
-		return false, 0, true, fmt.Errorf("unknown created_at is not scorable")
+		return false, 0, true, errPromoteUndated
 	}
 	createdAtStr := data["created_at"]
 	if createdAtStr == "" {
@@ -506,6 +510,10 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 		// Still active, but it changed on every attempt. Nothing moved.
 		if errors.Is(err, errMemoryConflict) {
 			jsonError(w, "memory changed during promotion; retry the request", http.StatusConflict)
+			return
+		}
+		if errors.Is(err, errPromoteUndated) {
+			jsonError(w, err.Error(), http.StatusConflict)
 			return
 		}
 		log.Printf("promote error tenant=%s doc=%s: %v", tenantID, req.DocID, err)

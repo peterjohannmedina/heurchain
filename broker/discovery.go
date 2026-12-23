@@ -288,6 +288,7 @@ The explicit single-memory operation is not subject to the consolidation dry-run
 A missing or forgotten ID returns 404. Retrying an archived ID returns HTTP 200 with
 ` + "`promoted: false`" + `, ` + "`reason: already_vaulted`" + ` and ` + "`activation: null`" + `, and moves nothing.
 A memory that keeps changing during the request returns 409, stays active and can be retried.
+A memory whose creation time is unknown returns 409 and stays active.
 
 ### ` + "`POST /vault/flush-working-memory`" + `
 
@@ -618,7 +619,7 @@ var discoveryJSON = discoverySpec{
 		{
 			Path:         "/promote",
 			Method:       "POST",
-			Summary:      "Conditionally archive one active memory below the configured activation threshold. Does not boost retrieval. Archived IDs return already_vaulted. Missing IDs return 404.",
+			Summary:      "Conditionally archive one active memory below the configured activation threshold. Does not boost retrieval. Archived IDs return already_vaulted. Missing IDs return 404. Unknown creation times return 409.",
 			AuthRequired: true,
 		},
 		{
