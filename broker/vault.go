@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -1096,6 +1097,19 @@ func writeJSONStatus(w http.ResponseWriter, status int, payload interface{}) {
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
+// unixSecondsCreatedAt is the one integer shape accepted on import: ten digits,
+// 2001-09-09 through 2286-11-20.
+var unixSecondsCreatedAt = regexp.MustCompile(`^[1-9][0-9]{9}$`)
+
+// ambiguousIntegerCreatedAt reports an integer that is not ten-digit Unix
+// seconds. parseCreatedAt reads any integer as seconds, which would turn a
+// year ("2024") or a compact date ("20240115") into a known date in 1970.
+func ambiguousIntegerCreatedAt(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	_, err := strconv.ParseInt(raw, 10, 64)
+	return err == nil && !unixSecondsCreatedAt.MatchString(raw)
+}
+
 // normalizeKnownCreatedAt accepts the timestamp shapes the archive has carried
 // without ever falling back to import time. It returns false when the value is
 // not a real timestamp; the import preflight rejects such a record instead of
@@ -1106,7 +1120,7 @@ func writeJSONStatus(w http.ResponseWriter, status int, payload interface{}) {
 // a backup round trip. Zone-less values keep the historical UTC reading.
 func normalizeKnownCreatedAt(raw string) (string, bool) {
 	raw = strings.TrimSpace(raw)
-	if raw == "" {
+	if raw == "" || ambiguousIntegerCreatedAt(raw) {
 		return "", false
 	}
 	// Go truncates sub-nanosecond digits and normalizes offsets with
@@ -1224,6 +1238,9 @@ func validateVaultImportRecord(rec vaultRecord, tenantID string, seen map[string
 				break
 			}
 			return fmt.Errorf("missing created_at; use created_at_state: unknown explicitly")
+		}
+		if ambiguousIntegerCreatedAt(rec.CreatedAt) {
+			return fmt.Errorf("ambiguous created_at %q: a digit-only value must be 10-digit Unix seconds", rec.CreatedAt)
 		}
 		if _, ok := normalizeKnownCreatedAt(rec.CreatedAt); !ok {
 			return fmt.Errorf("unparseable, out-of-range or inexact created_at %q", rec.CreatedAt)

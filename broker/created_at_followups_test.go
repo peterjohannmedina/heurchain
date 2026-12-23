@@ -88,6 +88,55 @@ func TestNormalizeKnownCreatedAtRejectsOutOfRangeYears(t *testing.T) {
 	}
 }
 
+// Only ten-digit Unix seconds are an unambiguous integer date. Years, compact
+// dates, other epoch units, signs and leading zeros are rejected, not guessed.
+func TestNormalizeKnownCreatedAtRejectsAmbiguousIntegers(t *testing.T) {
+	for raw, want := range map[string]string{
+		"1000000000":   "2001-09-09T01:46:40Z",
+		" 1705312800 ": "2024-01-15T10:00:00Z",
+		"9999999999":   "2286-11-20T17:46:39Z",
+	} {
+		if got, ok := normalizeKnownCreatedAt(raw); !ok || got != want {
+			t.Errorf("normalizeKnownCreatedAt(%q) = %q, %v; want %q", raw, got, ok, want)
+		}
+	}
+	for _, raw := range []string{
+		"0", "2024", "202401", "20240115", " 2024 ", "999999999", "10000000000",
+		"20240115103000", "1705312800123", "1705312800123456789",
+		"0000002024", "+1705312800", "-1705312800", "-2024",
+	} {
+		if got, ok := normalizeKnownCreatedAt(raw); ok {
+			t.Errorf("normalizeKnownCreatedAt(%q) = %q, want rejection", raw, got)
+		}
+	}
+	// Reading stored data is unchanged: only the import normalizer is strict.
+	if got, ok := parseCreatedAt("999999999"); !ok || got.Unix() != 999999999 {
+		t.Errorf("parseCreatedAt(999999999) = %v, %v", got, ok)
+	}
+}
+
+// One ambiguous date fails preflight with the value named, and the valid
+// record beside it is not written either.
+func TestVaultImportRejectsAmbiguousIntegerCreatedAt(t *testing.T) {
+	for _, raw := range []string{"2024", "20240115"} {
+		for _, state := range []string{"", "known"} {
+			f := newRecallFixture(t)
+			status, resp := importArchiveRaw(t, f.s, "t1", map[string]string{
+				"good.md": unknownTestDoc(vaultMarkdownDoc{ID: "good", CreatedAt: "1705312800", Text: "body"}),
+				"year.md": unknownTestDoc(vaultMarkdownDoc{ID: "year", CreatedAt: raw, CreatedAtState: state, Text: "body"}),
+			})
+			reason, _ := resp["reason"].(string)
+			if status != http.StatusBadRequest || resp["stored"] != float64(0) ||
+				!strings.Contains(reason, strconv.Quote(raw)) || !strings.Contains(reason, "10-digit Unix seconds") {
+				t.Fatalf("created_at=%q state=%q: status=%d response=%v", raw, state, status, resp)
+			}
+			if n := f.s.rdb.Exists(context.Background(), vecKey("t1", "good"), vecKey("t1", "year")).Val(); n != 0 {
+				t.Fatalf("created_at=%q state=%q: %d records were stored", raw, state, n)
+			}
+		}
+	}
+}
+
 // Import preflight rejects a malformed or out-of-range declared date rather
 // than storing it or replacing it with import time. Nothing is written.
 func TestVaultImportRejectsMalformedAndOutOfRangeCreatedAt(t *testing.T) {
