@@ -442,8 +442,13 @@ func writeVaultEntry(zw *zip.Writer, tenantID, id, name, status string, data map
 		prettyMeta = []byte("{}")
 	}
 
+	createdAt := exportedCreatedAt(data["created_at"])
+	if createdAt == "" && data["created_at"] != "" {
+		log.Printf("vault export tenant=%s id=%s: stored created_at %.40q is not a usable time; exported as unknown",
+			tenantID, id, data["created_at"])
+	}
 	createdAtState := data["created_at_state"]
-	if createdAtState == "" && data["created_at"] == "" {
+	if createdAtState == "" && createdAt == "" {
 		// Legacy records written before created_at existed have no stored
 		// time. Export them explicitly unknown so the same broker can restore
 		// its own backup instead of rejecting an ambiguous empty timestamp.
@@ -453,7 +458,7 @@ func writeVaultEntry(zw *zip.Writer, tenantID, id, name, status string, data map
 		ID:             id,
 		Tenant:         tenantID,
 		AgentID:        agentID,
-		CreatedAt:      data["created_at"],
+		CreatedAt:      createdAt,
 		CreatedAtState: createdAtState,
 		UpdatedAt:      data["updated_at"],
 		Namespace:      data["namespace"],
@@ -1097,17 +1102,71 @@ func writeJSONStatus(w http.ResponseWriter, status int, payload interface{}) {
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
-// unixSecondsCreatedAt is the one integer shape accepted on import: ten digits,
-// 2001-09-09 through 2286-11-20.
-var unixSecondsCreatedAt = regexp.MustCompile(`^[1-9][0-9]{9}$`)
+var integerCreatedAt = regexp.MustCompile(`^[+-]?[0-9]+$`)
 
-// ambiguousIntegerCreatedAt reports an integer that is not ten-digit Unix
-// seconds. parseCreatedAt reads any integer as seconds, which would turn a
-// year ("2024") or a compact date ("20240115") into a known date in 1970.
-func ambiguousIntegerCreatedAt(raw string) bool {
+const importedIntegerForms = "an integer must be an 8-digit YYYYMMDD date, 10-digit Unix seconds or " +
+	"13-digit Unix milliseconds; use RFC 3339 for other dates, or an empty created_at with created_at_state: unknown"
+
+// parseImportedIntegerCreatedAt reads a digit-only created_at from an archive.
+// The digit count selects the form: 8 is a YYYYMMDD date in UTC, 10 is Unix
+// seconds and 13 is Unix milliseconds. Everything else is refused, because
+// parseCreatedAt reads any integer as seconds and would turn a year ("2024")
+// into a known date in 1970. integer reports whether raw is an integer at all;
+// err is set only when it is one that must be refused.
+//
+// An epoch value may not start with zero. No broker writes one that way, and a
+// padded number would name a date in 1970. That bounds both epoch forms to
+// 2001-09-09 through 2286-11-20. There is deliberately no bound relative to
+// the current time: whether an archive restores must not depend on the day or
+// the clock of the host restoring it.
+func parseImportedIntegerCreatedAt(raw string) (t time.Time, integer bool, err error) {
 	raw = strings.TrimSpace(raw)
-	_, err := strconv.ParseInt(raw, 10, 64)
-	return err == nil && !unixSecondsCreatedAt.MatchString(raw)
+	if !integerCreatedAt.MatchString(raw) {
+		return time.Time{}, false, nil
+	}
+	signed := raw[0] == '+' || raw[0] == '-'
+	switch {
+	case !signed && len(raw) == 8:
+		if t, perr := time.Parse("20060102", raw); perr == nil && t.Year() >= 1 {
+			return t, true, nil
+		}
+		return time.Time{}, true, fmt.Errorf("created_at %q is not a calendar date: %s", raw, importedIntegerForms)
+	case !signed && raw[0] != '0' && (len(raw) == 10 || len(raw) == 13):
+		n, perr := strconv.ParseInt(raw, 10, 64)
+		if perr != nil {
+			return time.Time{}, true, perr
+		}
+		if len(raw) == 13 {
+			return time.UnixMilli(n).UTC(), true, nil
+		}
+		return time.Unix(n, 0).UTC(), true, nil
+	}
+	return time.Time{}, true, fmt.Errorf("ambiguous created_at %.40q: %s", raw, importedIntegerForms)
+}
+
+// exportedCreatedAt returns the created_at an archive carries for a stored
+// value. Stored integers are Unix seconds at any length, but import accepts
+// only the forms above, so an integer that import would refuse or read as a
+// different time is written as the RFC 3339 instant it already stands for. One
+// that stands for no representable instant is exported as unknown unless import
+// can read it. Every other value, ten-digit seconds included, is unchanged.
+func exportedCreatedAt(raw string) string {
+	imported, integer, err := parseImportedIntegerCreatedAt(raw)
+	if !integer {
+		return raw
+	}
+	if stored, ok := parseCreatedAt(raw); ok {
+		if formatted, ok := formatCreatedAtInstant(stored); ok {
+			if err == nil && imported.Equal(stored) {
+				return raw
+			}
+			return formatted
+		}
+	}
+	if err != nil {
+		return ""
+	}
+	return raw
 }
 
 // normalizeKnownCreatedAt accepts the timestamp shapes the archive has carried
@@ -1120,8 +1179,13 @@ func ambiguousIntegerCreatedAt(raw string) bool {
 // a backup round trip. Zone-less values keep the historical UTC reading.
 func normalizeKnownCreatedAt(raw string) (string, bool) {
 	raw = strings.TrimSpace(raw)
-	if raw == "" || ambiguousIntegerCreatedAt(raw) {
+	if raw == "" {
 		return "", false
+	}
+	if t, integer, err := parseImportedIntegerCreatedAt(raw); err != nil {
+		return "", false
+	} else if integer {
+		return formatCreatedAtInstant(t)
 	}
 	// Go truncates sub-nanosecond digits and normalizes offsets with
 	// hour 24 or minute 60. Do not silently restore a different instant.
@@ -1239,8 +1303,8 @@ func validateVaultImportRecord(rec vaultRecord, tenantID string, seen map[string
 			}
 			return fmt.Errorf("missing created_at; use created_at_state: unknown explicitly")
 		}
-		if ambiguousIntegerCreatedAt(rec.CreatedAt) {
-			return fmt.Errorf("ambiguous created_at %q: a digit-only value must be 10-digit Unix seconds", rec.CreatedAt)
+		if _, _, err := parseImportedIntegerCreatedAt(rec.CreatedAt); err != nil {
+			return err
 		}
 		if _, ok := normalizeKnownCreatedAt(rec.CreatedAt); !ok {
 			return fmt.Errorf("unparseable, out-of-range or inexact created_at %q", rec.CreatedAt)

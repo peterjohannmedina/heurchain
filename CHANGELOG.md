@@ -70,9 +70,14 @@ initial self-hosted broker is `v0.6.1`. npm packages use `npm-v*` tags.
   nonzero digits beyond nanoseconds and UTC years outside 0001-9999 before writing any
   records. Extra trailing zeros are accepted. An ordinary update of a
   record that has no creation time records it as unknown instead of stamping the update time.
-- Vault import accepts a digit-only `created_at` only as 10-digit Unix seconds. Other integers,
-  such as `2024` or `20240115`, were read as seconds and restored as known dates in 1970; they
-  now fail preflight and nothing is written. Use an ISO date such as `2024-01-15` instead.
+- Vault import reads a digit-only `created_at` by its length: 8 digits are a `YYYYMMDD` date in
+  UTC, 10 digits are Unix seconds and 13 digits are Unix milliseconds. Any integer was read as
+  seconds before, so `2024` and `20240115` restored as known dates in 1970. An impossible date, a
+  sign, a leading zero on an epoch value or any other length now fails preflight with the accepted
+  forms named, and nothing is written. Stored values are read as before. Export writes a stored
+  integer that import would refuse or date differently as RFC 3339, so the broker's own archives
+  stay restorable. To fix an archive that is now refused, see "Creation times in a Vault archive"
+  in docs/install.md.
 - A `manifest.json` that lacks `format`, `count` or `records`, or whose `active`/`archived`
   totals are not integers, is read strictly: blank creation times are rejected rather than
   restored as unknown, as for any malformed manifest.
