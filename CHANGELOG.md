@@ -61,8 +61,9 @@ initial self-hosted broker is `v0.6.1`. npm packages use `npm-v*` tags.
 ## Unreleased
 
 - The automatic recall hook (1.3.0-oss.3) escapes `<` and `>` in recalled text, record IDs and
-  agent IDs and keeps each record on one line, so a stored memory can no longer close the
-  `<heurchain-recall>` block that marks it as untrusted. Re-run `connect` for each client to
+  agent IDs, tells the model so, replaces control characters with spaces and keeps each record
+  on one line, so a stored memory can no longer close the `<heurchain-recall>` block that
+  marks it as untrusted. Re-run `connect` for each client to
   replace an installed hook.
 - Vault archives may carry `created_at_state: unknown` when the original creation time is
   unavailable. Import, storage, export, manifest, search and agent context preserve that
