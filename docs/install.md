@@ -331,6 +331,9 @@ The drill shows that a backup restores and is consistent. It never touches the r
 stack: it works on copies in a scratch directory, with its own Redis container and
 broker port.
 
+Run it in a Linux, macOS or WSL shell. Git Bash on Windows rewrites the container path in
+step 2, so the drill Redis would start empty and a good backup would look lost.
+
 > **STOP.** The drill never needs the live Redis, SQLite file or Qdrant, the Compose
 > project, or the `redis-data`, `broker-data` and `qdrant-data` volumes. If a step
 > would read from or write to any of those, stop. Restoring over live data is a
@@ -359,8 +362,8 @@ broker port.
    docker run -d --name heurchain-restore-drill -p 127.0.0.1:6390:6379 \
      --user "$(id -u):$(id -g)" -v "$DRILL/redis-data:/data" redis:7.4-alpine \
      redis-server --appendonly yes --appendfsync everysec
-   rd() { docker exec heurchain-restore-drill redis-cli "$@"; }
-   rd INFO persistence | grep -E '^(loading|aof_enabled|aof_last_write_status):'
+   drill_redis() { docker exec heurchain-restore-drill redis-cli "$@"; }
+   drill_redis INFO persistence | grep -E '^(loading|aof_enabled|aof_last_write_status):'
    ```
 
    Expect `loading:0`, `aof_enabled:1` and `aof_last_write_status:ok`.
@@ -372,7 +375,7 @@ broker port.
    would lose the data the same way.
 
 3. Check each store, then check them against each other.
-   - **Redis:** run the three count commands with `rd` instead of `redis-cli`. Each
+   - **Redis:** run the three count commands with `drill_redis` instead of `redis-cli`. Each
      count must equal the one you recorded.
    - **SQLite:** expect `ok`, no foreign-key rows, schema version `14` for
      0.6.9-oss.1 and the tenants you expect:
@@ -384,17 +387,17 @@ broker port.
 
    - **Across them:** every tenant ID with Redis records must have a row in
      `tenants`. List the IDs in Redis with
-     `rd --scan --pattern 'tenant:*' | cut -d: -f2 | sort -u`. A tenant in Redis
+     `drill_redis --scan --pattern 'tenant:*' | cut -d: -f2 | sort -u`. A tenant in Redis
      with no SQLite row means the two files are from different times. Take a new
      backup with all writers stopped.
 
 4. Check the recorded IDs. Replace `$ID` with each one in turn.
-   - **Active:** `rd SISMEMBER "tenant:$TENANT:vecs" $ID` returns `1`, and
-     `rd HGET "tenant:$TENANT:vec:$ID" text` returns the text you stored.
-   - **Archived:** `rd EXISTS "tenant:$TENANT:vault:$ID"` returns `1`. The ID must
+   - **Active:** `drill_redis SISMEMBER "tenant:$TENANT:vecs" $ID` returns `1`, and
+     `drill_redis HGET "tenant:$TENANT:vec:$ID" text` returns the text you stored.
+   - **Archived:** `drill_redis EXISTS "tenant:$TENANT:vault:$ID"` returns `1`. The ID must
      be absent from the active set (`SISMEMBER` returns `0`) and have no
      `tenant:$TENANT:vec:$ID` hash.
-   - **Forgotten:** `rd GET "tenant:$TENANT:memory:forgotten:$ID"` returns a
+   - **Forgotten:** `drill_redis GET "tenant:$TENANT:memory:forgotten:$ID"` returns a
      tombstone that holds only the ID, revision and time. `SISMEMBER` returns `0`,
      and `EXISTS` returns `0` for `tenant:$TENANT:vec:$ID`, `tenant:$TENANT:vault:$ID`
      and `tenant:$TENANT:memory:versions:$ID`.
