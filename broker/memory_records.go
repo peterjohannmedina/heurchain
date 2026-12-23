@@ -150,6 +150,16 @@ end
 -- An explicit known timestamp from an archive is content, not an ordinary
 -- old-client update: a replay must not silently keep a different stored date.
 if explicitKnown and (previous.created_at or '') ~= (incoming.created_at or '') then same = false end
+-- A restore whose body matches an active record with lost membership repairs
+-- it and keeps every stored field. Only an ordinary record that is otherwise
+-- identical to an archived checkpoint is rewritten, to take on that kind.
+if active and ARGV[7] == '1' then
+  local becomesCheckpoint = (previous.record_kind or '') ~= (incoming.record_kind or '')
+  for _, k in ipairs({'agent_id','tags','metadata','namespace','created_at','created_at_state'}) do
+    if (previous[k] or '') ~= (incoming[k] or '') then becomesCheckpoint = false end
+  end
+  same = not becomesCheckpoint
+end
 if same and active then
   -- Repair membership and queue projection without replacing the content or
   -- certifying an earlier write whose completion was unknown.

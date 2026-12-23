@@ -316,12 +316,13 @@ use the operating system's temporary directory. Linux and macOS unlink the open
 scratch file immediately. On Windows, scratch files are removed when the request ends.
 
 For an active ID, restore compares the exact body text, including whitespace.
-An identical body is a replay. A different body leaves the current record intact,
-including when its active membership is missing or another writer stored it while
-the restore was running. Both count toward `skipped`. The `conflicted` count includes
-only differing bodies. The `conflicted_ids` array lists the first 100 such IDs in
-archive order and is empty when there are none. If more were skipped,
-`conflicted_ids_truncated` is true and the count still covers all conflicts.
+An identical body is a replay: the active record keeps its own tags, metadata, agent,
+namespace and creation time, and differences in them are not reported. A different body
+leaves the current record intact, including when its active membership is missing or
+another writer stored it while the restore was running. Both count toward `skipped`.
+The `conflicted` count includes only differing bodies. The `conflicted_ids` array lists
+the first 100 such IDs in archive order and is empty when there are none. If more were
+skipped, `conflicted_ids_truncated` is true and the count still covers all conflicts.
 
 An identical replay of active content with the same record kind restores missing
 membership and queues indexing while preserving the content revision and history.

@@ -215,3 +215,70 @@ func TestVaultImportConflictExportRoundTrip(t *testing.T) {
 		t.Fatalf("edited record: %q, %v", text, err)
 	}
 }
+
+// Losing active membership must not let a restore of the same body replace the
+// rest of the active record. The restore repairs membership and changes nothing else.
+func TestVaultImportSameBodyKeepsActiveFields(t *testing.T) {
+	const id, created = "doc-0", "2026-01-02T03:04:05Z"
+	for _, tc := range []struct {
+		name, kind string
+		edit       func(*vaultMarkdownDoc)
+	}{
+		{"re-embedded vector", "", func(*vaultMarkdownDoc) {}},
+		{"tags", "", func(d *vaultMarkdownDoc) { d.Tags = []string{"old"} }},
+		{"metadata", "", func(d *vaultMarkdownDoc) { d.MetaJSON = []byte(`{"v":"old"}`) }},
+		{"agent", "", func(d *vaultMarkdownDoc) { d.AgentID = "other" }},
+		{"namespace", "", func(d *vaultMarkdownDoc) { d.Namespace = "self" }},
+		{"creation time", "", func(d *vaultMarkdownDoc) { d.CreatedAt = "2020-01-01T00:00:00Z" }},
+		{"checkpoint metadata", "checkpoint", func(d *vaultMarkdownDoc) { d.MetaJSON = []byte(`{"v":"old"}`) }},
+		{"kind and metadata", "", func(d *vaultMarkdownDoc) {
+			d.RecordKind, d.MetaJSON = "checkpoint", []byte(`{"v":"old"}`)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newRecallFixture(t).s
+			ctx := context.Background()
+			key := vecKey("t1", id)
+			seed := storedVector{
+				ID: id, Text: "same body", AgentID: "writer", Tags: []string{"new"}, Namespace: "notes",
+				CreatedAt: created, Metadata: json.RawMessage(`{"v":"new"}`), RecordKind: tc.kind,
+				Embedding: []float32{0, 1}, Model: "fixture",
+			}
+			if err, idx := s.storeWithIndexes(ctx, "t1", seed); err != nil || idx != nil {
+				t.Fatalf("seed: %v %v", err, idx)
+			}
+			if err := s.rdb.SRem(ctx, vecSetKey("t1"), id).Err(); err != nil {
+				t.Fatal(err)
+			}
+			before := s.rdb.HGetAll(ctx, key).Val()
+
+			doc := vaultMarkdownDoc{
+				ID: id, Tenant: "t1", AgentID: "writer", Tags: []string{"new"}, Namespace: "notes",
+				CreatedAt: created, MetaJSON: []byte(`{"v":"new"}`), RecordKind: tc.kind, Text: "same body",
+			}
+			tc.edit(&doc)
+			receipt := importArchive(t, s, "t1", map[string]string{"doc.md": doc.render()})
+			if receipt["stored"] != 0 || receipt["skipped"] != 1 || receipt["repaired"] != 1 ||
+				receipt["failed"] != 0 || receipt["conflicted"] != 0 {
+				t.Errorf("receipt: %v", receipt)
+			}
+			after := s.rdb.HGetAll(ctx, key).Val()
+			// Only the repair's own completion marker may be added.
+			if after["completed_replay_revision"] == "" {
+				t.Error("repair left no completion marker")
+			}
+			delete(after, "completed_replay_revision")
+			if !maps.Equal(before, after) {
+				t.Errorf("active record changed\nbefore %v\nafter  %v", before, after)
+			}
+			if !s.rdb.SIsMember(ctx, vecSetKey("t1"), id).Val() {
+				t.Error("membership was not repaired")
+			}
+			requireMemoryKey(t, s, memoryVersionsKey("t1", id), 0)
+			var charged int
+			if err := s.db.QueryRow("SELECT COUNT(*) FROM usage_events WHERE event_type='store'").Scan(&charged); err != nil || charged != 0 {
+				t.Errorf("charged %d: %v", charged, err)
+			}
+		})
+	}
+}
