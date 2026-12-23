@@ -392,13 +392,12 @@ func promoteSingleDoc(ctx context.Context, rdb *redis.Client, tenantID, docID st
 // promoteSingleDocOnce makes one scored decision. decided is false only when
 // the conditional move found the record changed since it was read.
 func promoteSingleDocOnce(ctx context.Context, rdb *redis.Client, tenantID, docID string) (moved bool, ai float64, decided bool, err error) {
-	key := vecKey(tenantID, docID)
-	data, err := rdb.HGetAll(ctx, key).Result()
+	data, tier, err := readMemoryFields(ctx, rdb, tenantID, docID)
 	if err != nil {
 		return false, 0, true, err
 	}
-	if len(data) == 0 {
-		return false, 0, true, fmt.Errorf("document not found")
+	if tier != "active" {
+		return false, 0, true, fmt.Errorf("active document not found")
 	}
 
 	if data["created_at_state"] == "unknown" {
@@ -502,6 +501,11 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 		// The record may be missing, forgotten or archived, including by another
 		// writer after this request read it. That is not a server failure.
 		if writePromoteInactive(ctx, w, s.rdb, tenantID, req.DocID) {
+			return
+		}
+		// Still active, but it changed on every attempt. Nothing moved.
+		if errors.Is(err, errMemoryConflict) {
+			jsonError(w, "memory changed during promotion; retry the request", http.StatusConflict)
 			return
 		}
 		log.Printf("promote error tenant=%s doc=%s: %v", tenantID, req.DocID, err)

@@ -287,6 +287,7 @@ search or query. Use this only to explicitly archive a memory, not to confirm a 
 The explicit single-memory operation is not subject to the consolidation dry-run setting.
 A missing or forgotten ID returns 404. Retrying an archived ID returns HTTP 200 with
 ` + "`promoted: false`" + `, ` + "`reason: already_vaulted`" + ` and ` + "`activation: null`" + `, and moves nothing.
+A memory that keeps changing during the request returns 409, stays active and can be retried.
 
 ### ` + "`POST /vault/flush-working-memory`" + `
 
