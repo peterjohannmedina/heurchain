@@ -4,9 +4,10 @@ import assert from 'node:assert/strict';
 import {readFileSync,writeFileSync,mkdtempSync,mkdirSync,cpSync,copyFileSync,existsSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {spawnSync} from 'node:child_process';
+import {createServer} from 'node:http';
+import {spawn,spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {setEnv,embedBlock,setEmbed,composeArgs,projectOf,PROJECT_RE} from '../bin/heurchain.mjs';
+import {setEnv,embedBlock,setEmbed,composeArgs,projectOf,PROJECT_RE,instanceOf} from '../bin/heurchain.mjs';
 
 const yaml=readFileSync(new URL('../../deploy/broker.yaml',import.meta.url),'utf8');
 
@@ -14,6 +15,7 @@ test('setEnv replaces, uncomments or appends', () => {
   assert.equal(setEnv('A=1\n# B=2\n','B','3'),'A=1\nB=3\n');
   assert.equal(setEnv('A=1\n','A','2'),'A=2\n');
   assert.equal(setEnv('A=1','C','x'),'A=1\nC=x\n');
+  assert.equal(setEnv('# note\r\nA=1\r\n','A','2'),'# note\r\nA=2\r\n','CRLF files keep their lines');
 });
 
 test('embed block swaps only the embed: section of the shipped broker.yaml', () => {
@@ -41,7 +43,13 @@ function fixture(t){
   for(const f of ['package.json','LICENSE'])copyFileSync(join(repo,'npm',f),join(pkg,f));
   cpSync(join(repo,'deploy'),join(pkg,'deploy'),{recursive:true,filter:p=>!/[\\/]\.env$/.test(p)});
   const cli=(...args)=>spawnSync(process.execPath,[join(pkg,'bin','heurchain.mjs'),...args],{cwd:root,encoding:'utf8'});
-  return {root,cli};
+  // Asynchronous, so a fake broker in this process can answer.
+  const cliAsync=(...args)=>new Promise((done,reject)=>{
+    const p=spawn(process.execPath,[join(pkg,'bin','heurchain.mjs'),...args],{cwd:root}),out={stdout:'',stderr:''};
+    for(const k of ['stdout','stderr'])p[k].on('data',d=>out[k]+=d);
+    p.on('error',reject);p.on('close',status=>done({status,...out}));
+  });
+  return {root,cli,cliAsync};
 }
 const envOf=dir=>Object.fromEntries(readFileSync(join(dir,'deploy','.env'),'utf8').split(/\r?\n/).filter(l=>/^[A-Z_][A-Z0-9_]*=/.test(l)).map(l=>[l.slice(0,l.indexOf('=')),l.slice(l.indexOf('=')+1)]));
 
@@ -92,6 +100,68 @@ test('init --project names a new stack and never renames an existing one', t => 
   assert.equal(r.status,1);
   assert.match(r.stderr,/--project must be/);
   assert.ok(!existsSync(join(root,'bad')));
+});
+
+test('instanceOf reads the value as Compose passes it to the broker', () => {
+  for(const [raw,want] of [['hc-1','hc-1'],['"my box"','my box'],["'hc-1' # note",'hc-1'],['hc-1 # note','hc-1'],['hc#1','hc#1'],['# note','unconfigured'],['',"unconfigured"],[undefined,'unconfigured']])
+    assert.equal(instanceOf({HEURCHAIN_INSTANCE_ID:raw}),want,String(raw));
+});
+
+test('init gives each new install its own instance ID and keeps it on upgrade', t => {
+  const {root,cli}=fixture(t),a=join(root,'a'),b=join(root,'b');
+  for(const d of [a,b])assert.equal(cli('init',d).status,0);
+  const id=envOf(a).HEURCHAIN_INSTANCE_ID;
+  assert.match(id,/^hc-[0-9a-f]{16}$/);
+  assert.notEqual(envOf(b).HEURCHAIN_INSTANCE_ID,id);
+  assert.equal(cli('init',a).status,0);
+  assert.equal(envOf(a).HEURCHAIN_INSTANCE_ID,id);
+});
+
+test('tenant sends the admin password only to the broker of this install', async t => {
+  const {root,cli,cliAsync}=fixture(t),dir=join(root,'srv');
+  let health,seen=[];
+  const broker=createServer((req,res)=>{
+    seen.push({url:req.url,auth:req.headers.authorization});
+    if(req.url==='/health'){const {status=200,headers={},body}=health;res.writeHead(status,headers);return res.end(body);}
+    res.setHeader('Content-Type','application/json');
+    res.end(JSON.stringify({tenant_id:'t-synthetic',api_key:'key-synthetic'}));
+  });
+  await new Promise(r=>broker.listen(0,'127.0.0.1',r));
+  t.after(()=>broker.close());
+  assert.equal(cli('init',dir,'--port',String(broker.address().port)).status,0);
+  const envFile=join(dir,'deploy','.env'),own=envOf(dir);
+  const reports=instance_id=>({body:JSON.stringify({status:'ok',instance_id})});
+  const tenant=async reply=>{health=reply;seen=[];return cliAsync('tenant',dir,'--name','N','--email','e@example.test','--json');};
+  const refused=(r,label)=>{
+    assert.equal(r.status,1,label);
+    assert.match(r.stderr,/admin password was not sent/,label);
+    assert.ok(!(r.stdout+r.stderr).includes(own.ADMIN_PASS),label);
+    assert.deepEqual(seen,[{url:'/health',auth:undefined}],label+': one request, no credentials');
+  };
+  const created=r=>{
+    assert.equal(r.status,0,r.stderr);
+    assert.deepEqual(JSON.parse(r.stdout),{tenant_id:'t-synthetic',api_key:'key-synthetic'});
+    assert.deepEqual(seen,[{url:'/health',auth:undefined},{url:'/admin/tenants',auth:'Basic '+Buffer.from(`${own.ADMIN_USER}:${own.ADMIN_PASS}`).toString('base64')}]);
+  };
+
+  refused(await tenant(reports('hc-another')),'another install');
+  refused(await tenant(reports('self-hosted')),'an older install on the port');
+  refused(await tenant({body:'{"status":"ok"}'}),'no instance ID');
+  refused(await tenant({body:'<html>'}),'not a broker');
+  let r=await tenant({status:302,headers:{Location:'/elsewhere'}});
+  assert.equal(r.status,1);
+  assert.deepEqual(seen,[{url:'/health',auth:undefined}],'a redirect is not followed');
+
+  r=await tenant(reports(own.HEURCHAIN_INSTANCE_ID));
+  created(r);
+  assert.equal(r.stderr,'');
+
+  // An install from before unique IDs keeps working, with a warning on stderr only.
+  writeFileSync(envFile,setEnv(readFileSync(envFile,'utf8'),'HEURCHAIN_INSTANCE_ID','self-hosted'));
+  r=await tenant(reports('self-hosted'));
+  created(r);
+  assert.match(r.stderr,/warning: this install has no instance ID of its own/);
+  refused(await tenant(reports('hc-another')),'a newer install on the port');
 });
 
 // Resolves the stacks with `docker compose config` only (no containers, images or volumes).

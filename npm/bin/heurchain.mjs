@@ -62,9 +62,17 @@ export function composeArgs(dir,env){
   const file=join(dir,'deploy','compose.yaml'),p=env.HEURCHAIN_PROJECT;
   return p?['-f',file,'-p',p]:['-f',file];
 }
+// deploy/.env.example ships this label, so any number of installs may share it.
+export const SHARED_INSTANCE='self-hosted';
+// The ID this directory's broker reports in /health. Compose strips quotes and trailing
+// comments from env_file values; the broker falls back to "unconfigured".
+export function instanceOf(env){
+  const raw=(env.HEURCHAIN_INSTANCE_ID||'').trim(),quoted=/^(["'])(.*?)\1/.exec(raw);
+  return (quoted?quoted[2]:raw.replace(/(^|\s)#.*$/,'')).trim()||'unconfigured';
+}
 // Set KEY=value, replacing an existing or commented-out line; append otherwise.
 export function setEnv(text,key,value){
-  const line=`${key}=${value}`,re=new RegExp(`^#?\\s*${key}=.*$`,'m');
+  const line=`${key}=${value}`,re=new RegExp(`^#?[ \\t]*${key}=.*$`,'m');
   return re.test(text)?text.replace(re,line):text.replace(/\n*$/,'\n')+line+'\n';
 }
 // Replace the embed: block of broker.yaml (the strict loader accepts these keys).
@@ -142,6 +150,7 @@ function init(dir,opt){
   if(!kept['deploy/.env']){
     let text=readFileSync(join(dir,'deploy','.env.example'),'utf8');
     text=text.replace(/^ADMIN_USER=.*$/m,'ADMIN_USER=admin').replace(/^ADMIN_PASS=.*$/m,'ADMIN_PASS='+randomBytes(24).toString('base64url'));
+    text=setEnv(text,'HEURCHAIN_INSTANCE_ID','hc-'+randomBytes(8).toString('hex'));
     if(opt.port){if(!/^[0-9]{2,5}$/.test(opt.port))fail('--port must be a port number.');text=setEnv(text,'HEURCHAIN_PORT',opt.port);}
     if(opt.project)text=setEnv(text,'HEURCHAIN_PROJECT',opt.project);
     writeFileSync(envPath(dir),text,{mode:0o600});try{chmodSync(envPath(dir),0o600);}catch{}
@@ -167,6 +176,18 @@ async function waitReady(base,seconds=300){
     await new Promise(r=>setTimeout(r,2000));
   }
   fail(`the broker at ${base} did not become ready within ${seconds}s. Check: docker compose -f deploy/compose.yaml logs broker`);
+}
+
+// Before sending the admin password, check that the broker on the port is this
+// directory's. This catches a mix-up between installs. It does not authenticate the
+// broker: /health is public, so a hostile listener could copy the ID.
+async function verifyInstance(base,env,dir){
+  const expected=instanceOf(env);
+  const r=await fetch(base+'/health',{redirect:'error',signal:AbortSignal.timeout(5000)}).catch(()=>null);
+  if(!r)fail(`no broker answered at ${base}. Start it with: npx heurchain up ${dir}`);
+  const actual=(await r.json().catch(()=>null))?.instance_id;
+  if(actual!==expected)fail(`the server at ${base} is not the broker of ${dir}: /health reports instance ${JSON.stringify(actual??null)}, deploy/.env expects ${JSON.stringify(expected)}. The admin password was not sent. Another install may be using this port. If you changed HEURCHAIN_INSTANCE_ID, apply it with: npx heurchain up ${dir}`);
+  if(expected===SHARED_INSTANCE||expected==='unconfigured')console.error(`heurchain: warning: this install has no instance ID of its own ("${expected}"), so another install on the same port cannot be told apart. Set HEURCHAIN_INSTANCE_ID in deploy/.env to a unique value, then run: npx heurchain up ${dir}`);
 }
 
 // host-ollama: make sure the model is in the Ollama on this machine. The broker
@@ -218,6 +239,7 @@ async function main(){
     if(!opt.name||!opt.email)fail('tenant needs --name and --email.');
     const env=readEnv(dir),base=baseUrl(env);
     if(!env.ADMIN_USER||!env.ADMIN_PASS)fail('ADMIN_USER and ADMIN_PASS are not set in deploy/.env.');
+    await verifyInstance(base,env,dir);
     const r=await fetch(base+'/admin/tenants',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Basic '+Buffer.from(env.ADMIN_USER+':'+env.ADMIN_PASS).toString('base64')},body:JSON.stringify({name:opt.name,email:opt.email})}).catch(()=>null);
     if(!r)fail(`no broker answered at ${base}. Start it with: npx heurchain up ${dir}`);
     const j=await r.json().catch(()=>({}));

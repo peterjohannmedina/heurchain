@@ -95,6 +95,12 @@ second stack on the same machine, give it its own project and port when you crea
 stack only, and `status` reports its own URL and project. `init` does not change the project of an existing install, because the
 stack would start on new, empty volumes.
 
+`init` also gives each new install a random `HEURCHAIN_INSTANCE_ID`. `tenant` compares it with
+the one in the broker's `/health` and does not send the admin password if they differ, for
+example when another install is using the port. Installs created before this keep the shared
+ID `self-hosted`: `tenant` still works and prints a warning until you set a unique value in
+`deploy/.env` and run `up`. The check catches mix-ups; it does not authenticate the broker.
+
 `up` pulls the prebuilt broker image (linux/amd64 and arm64) built from exactly the source in
 this package, and compiles it only if the image cannot be pulled (`up --build` always
 compiles). The largest download is the bundled Ollama embedder (about 3.3 GB). If you already
