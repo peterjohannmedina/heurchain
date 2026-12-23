@@ -76,8 +76,9 @@ initial self-hosted broker is `v0.6.1`. npm packages use `npm-v*` tags.
 - Ranked demotion no longer skips a tenant because some records have
   `created_at_state: unknown`. The cut is `demote_fraction` of the dated records only.
   Undated records are never demoted by rank, stay active and count toward
-  `demote_min_working_set`. In such a tenant a few stale active-set members no longer block
-  the sweep, provided enough dated records were read. A record that exists but cannot be
+  `demote_min_working_set`. In such a tenant stale active-set members (IDs
+  with no record) no longer block the sweep, provided the dated records read are at least
+  `demote_fraction` of the dated and stale members together. A record that exists but cannot be
   scored still skips it. Importing an unknown creation time over a stored record that already
   has a known one keeps the known time.
 - Prebuilt multi-arch broker images (linux/amd64, linux/arm64) on
