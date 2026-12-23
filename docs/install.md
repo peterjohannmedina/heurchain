@@ -359,8 +359,8 @@ broker port.
    docker run -d --name heurchain-restore-drill -p 127.0.0.1:6390:6379 \
      --user "$(id -u):$(id -g)" -v "$DRILL/redis-data:/data" redis:7.4-alpine \
      redis-server --appendonly yes --appendfsync everysec
-   RD="docker exec heurchain-restore-drill redis-cli"
-   $RD INFO persistence | grep -E '^(loading|aof_enabled|aof_last_write_status):'
+   rd() { docker exec heurchain-restore-drill redis-cli "$@"; }
+   rd INFO persistence | grep -E '^(loading|aof_enabled|aof_last_write_status):'
    ```
 
    Expect `loading:0`, `aof_enabled:1` and `aof_last_write_status:ok`.
@@ -372,7 +372,7 @@ broker port.
    would lose the data the same way.
 
 3. Check each store, then check them against each other.
-   - **Redis:** run the three count commands with `$RD` instead of `redis-cli`. Each
+   - **Redis:** run the three count commands with `rd` instead of `redis-cli`. Each
      count must equal the one you recorded.
    - **SQLite:** expect `ok`, no foreign-key rows, schema version `14` for
      0.6.9-oss.1 and the tenants you expect:
@@ -384,17 +384,17 @@ broker port.
 
    - **Across them:** every tenant ID with Redis records must have a row in
      `tenants`. List the IDs in Redis with
-     `$RD --scan --pattern 'tenant:*' | cut -d: -f2 | sort -u`. A tenant in Redis
+     `rd --scan --pattern 'tenant:*' | cut -d: -f2 | sort -u`. A tenant in Redis
      with no SQLite row means the two files are from different times. Take a new
      backup with all writers stopped.
 
 4. Check the recorded IDs. Replace `$ID` with each one in turn.
-   - **Active:** `$RD SISMEMBER "tenant:$TENANT:vecs" $ID` returns `1`, and
-     `$RD HGET "tenant:$TENANT:vec:$ID" text` returns the text you stored.
-   - **Archived:** `$RD EXISTS "tenant:$TENANT:vault:$ID"` returns `1`. The ID must
+   - **Active:** `rd SISMEMBER "tenant:$TENANT:vecs" $ID` returns `1`, and
+     `rd HGET "tenant:$TENANT:vec:$ID" text` returns the text you stored.
+   - **Archived:** `rd EXISTS "tenant:$TENANT:vault:$ID"` returns `1`. The ID must
      be absent from the active set (`SISMEMBER` returns `0`) and have no
      `tenant:$TENANT:vec:$ID` hash.
-   - **Forgotten:** `$RD GET "tenant:$TENANT:memory:forgotten:$ID"` returns a
+   - **Forgotten:** `rd GET "tenant:$TENANT:memory:forgotten:$ID"` returns a
      tombstone that holds only the ID, revision and time. `SISMEMBER` returns `0`,
      and `EXISTS` returns `0` for `tenant:$TENANT:vec:$ID`, `tenant:$TENANT:vault:$ID`
      and `tenant:$TENANT:memory:versions:$ID`.
