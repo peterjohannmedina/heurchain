@@ -60,6 +60,11 @@ initial self-hosted broker is `v0.6.1`. npm packages use `npm-v*` tags.
 
 ## Unreleased
 
+- Vault restore no longer replaces or reactivates a memory that is in the archived tier.
+  Before, an older backup overwrote the newer archived body and was reported as an
+  ordinary import. The archived record is now left unchanged and counted in `skipped`; a
+  different body also counts in `conflicted` and is listed in `conflicted_ids`. An
+  ordinary `/store` to an archived ID still reactivates it.
 - Vault archives may carry `created_at_state: unknown` when the original creation time is
   unavailable. Import, storage, export, manifest, search and agent context preserve that
   state instead of substituting import time; old-client `/store` updates keep it. Version-1
