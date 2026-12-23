@@ -7,11 +7,13 @@ on:
   pull_request:
     paths:
       - "broker/**"
+      - "CHANGELOG.md" # read by TestChangelogDocumentsCurrentVersion
       - ".github/workflows/broker-go.yml"
   push:
     branches: [master]
     paths:
       - "broker/**"
+      - "CHANGELOG.md" # read by TestChangelogDocumentsCurrentVersion
       - ".github/workflows/broker-go.yml"
   workflow_dispatch:
 
