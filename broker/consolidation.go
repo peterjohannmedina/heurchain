@@ -507,9 +507,15 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A never-accessed record scores -Inf. Keep the completed move visible
+	// in the JSON receipt without changing the score used for comparison.
+	var reported any = activationScore
+	if math.IsInf(activationScore, 0) || math.IsNaN(activationScore) {
+		reported = nil
+	}
 	respondJSON(w, map[string]interface{}{
 		"promoted":   promoted,
-		"activation": activationScore,
+		"activation": reported,
 	})
 }
 
