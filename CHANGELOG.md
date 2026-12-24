@@ -119,6 +119,9 @@ initial self-hosted broker is `v0.6.1`. npm packages use `npm-v*` tags.
   corpus in batches of 256 and leave embeddings in Redis. With a large synthetic tenant, one of
   these calls could exhaust the broker's memory. `GET /agent/{agent_id}` also encodes its response
   one memory at a time. Responses are unchanged.
+- MCP `tools/list` no longer advertises `"required": null` for `heurchain_space_list`; a tool
+  without required arguments omits the member, which strict MCP clients and JSON Schema
+  validators reject when it is `null`.
 - `POST /admin/tenants` (and `heurchain tenant`) stores the tenant and its first API key in one
   transaction. A failed key write no longer leaves an active tenant with no usable key.
 
