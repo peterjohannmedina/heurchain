@@ -512,10 +512,9 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		log.Printf("audit_log write failed tenant=%s: %v", tenantID, err)
 	}
 
-	respondJSON(w, map[string]interface{}{
-		"results": results,
-		"count":   len(results),
-	})
+	respondJSONItems(w, map[string]interface{}{
+		"count": len(results),
+	}, "results", results)
 }
 
 // ---------------------------------------------------------------------------
