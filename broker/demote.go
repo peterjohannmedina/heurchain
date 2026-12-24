@@ -101,18 +101,20 @@ func keepLowest(h *candidateHeap, c demoteCandidate, limit int) {
 
 // rankPopulation counts the distinct active-set members a ranking scan saw.
 type rankPopulation struct {
-	dated   int // scored, so eligible for the cut
-	undated int // stored with an unknown creation time; active but never ranked
-	missing int // stale members whose hash no longer exists
+	dated     int // scored, so eligible for the cut
+	undated   int // stored with an unknown creation time; active but never ranked
+	forgotten int // residue of a forgotten memory; a set member but not working memory
+	missing   int // stale members whose hash no longer exists
 }
 
-// active is the number of members backed by a readable record.
+// active is the number of members backed by a readable, non-forgotten record.
 func (p rankPopulation) active() int { return p.dated + p.undated }
 
 // scanActivations streams a tenant's live documents and returns the
 // `limit` lowest-activation candidates, plus the population they came from.
 // A record that exists but cannot be scored fails the scan, unless it is
-// explicitly marked as having an unknown creation time.
+// explicitly marked as having an unknown creation time. Residue of a
+// forgotten memory is not working memory and takes no place in the cut.
 //
 // Read-only: no key is written or deleted here. Ranking is deliberately
 // separated from acting on the ranking so the caller can log, dry-run, or
@@ -151,6 +153,7 @@ func scanActivations(ctx context.Context, rdb *redis.Client, tenantID string, li
 			pipe := rdb.Pipeline()
 			cmds := make([]*redis.SliceCmd, len(ids))
 			hasEmbedding := make([]*redis.BoolCmd, len(ids))
+			tombstones := make([]*redis.IntCmd, len(ids))
 			exists := make([]*redis.IntCmd, len(ids))
 			for i, id := range ids {
 				// Only the three fields activation needs, plus the write
@@ -161,6 +164,7 @@ func scanActivations(ctx context.Context, rdb *redis.Client, tenantID string, li
 				key := vecKey(tenantID, id)
 				cmds[i] = pipe.HMGet(ctx, key, "created_at", "access_count", "namespace", "index_revision", "created_at_state")
 				hasEmbedding[i] = pipe.HExists(ctx, key, "embedding")
+				tombstones[i] = pipe.Exists(ctx, memoryTombstoneKey(tenantID, id))
 				exists[i] = pipe.Exists(ctx, key)
 			}
 			if _, err := pipe.Exec(ctx); err != nil {
@@ -169,6 +173,12 @@ func scanActivations(ctx context.Context, rdb *redis.Client, tenantID string, li
 
 			for i, id := range ids {
 				if !seen.add(id) {
+					continue
+				}
+				if tombstoneHidden(tombstones[i]) {
+					// Residue of a forgotten memory. The move would refuse it,
+					// so it must not take a place in the cut.
+					pop.forgotten++
 					continue
 				}
 				vals := cmds[i].Val()
@@ -350,13 +360,14 @@ func consolidateTenantRanked(ctx context.Context, rdb *redis.Client, tenantID st
 	if ctx.Err() != nil {
 		return 0, nil
 	}
-	// Without undated records every member must be readable. With them, stale
-	// members are tolerated while enough dated records were scored.
-	if err != nil || int64(scanned+pop.missing) != total || current != total ||
+	// Every member must be accounted for: dated, undated, forgotten residue
+	// and stale members. Stale members are tolerated only while enough dated
+	// records were scored; forgotten residue is never working memory.
+	if err != nil || int64(scanned+pop.forgotten+pop.missing) != total || current != total ||
 		(pop.missing > 0 && (pop.undated == 0 || pop.dated < requiredDated(pop, consolidationCfg.DemoteFraction))) {
 		consolidationMetrics.rankIncomplete.Add(1)
-		return 0, fmt.Errorf("%w: expected %d active records, validated %d (%d dated, %d undated), %d missing, current cardinality %d (error: %v)",
-			errRankSweepSkipped, total, scanned, pop.dated, pop.undated, pop.missing, current, err)
+		return 0, fmt.Errorf("%w: expected %d active records, validated %d (%d dated, %d undated, %d forgotten), %d missing, current cardinality %d (error: %v)",
+			errRankSweepSkipped, total, scanned, pop.dated, pop.undated, pop.forgotten, pop.missing, current, err)
 	}
 	if pop.undated > 0 {
 		log.Printf("consolidation: tenant %s has %d of %d records with an unknown creation time; exempt from the rank cut (%d stale members)",
@@ -364,6 +375,8 @@ func consolidateTenantRanked(ctx context.Context, rdb *redis.Client, tenantID st
 	}
 
 	// Only dated records can be cut, so the cut is a fraction of those alone.
+	// Undated records stay active and count toward the working-set floor;
+	// forgotten residue is not working memory at all.
 	want = min(want, int(float64(pop.dated)*consolidationCfg.DemoteFraction))
 	moveFloor := floor
 	if floor > 0 {
@@ -372,8 +385,11 @@ func consolidateTenantRanked(ctx context.Context, rdb *redis.Client, tenantID st
 			want = allowed
 		}
 		// The move rechecks the floor against the set's cardinality, which
-		// still counts the stale members.
-		moveFloor += pop.missing
+		// still counts stale members and forgotten residue.
+		moveFloor += pop.missing + pop.forgotten
+	}
+	for h.Len() > want {
+		heap.Pop(&h)
 	}
 	for h.Len() > want {
 		heap.Pop(&h)

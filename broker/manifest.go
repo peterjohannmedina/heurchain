@@ -119,8 +119,64 @@ func (s *Server) handleMemoryManifest(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, summary)
 }
 
+// vecReadBatch is how many records a whole-corpus listing reads per
+// transaction.
+const vecReadBatch = 256
+
+// manifestFields are the hash fields the manifest and the agent listing rank
+// on. The embedding, text and metadata stay in Redis: together they are nearly
+// all of a record, and a large corpus of them does not fit in broker memory.
+var manifestFields = []string{"agent_id", "tags", "created_at", "created_at_state"}
+
+// readVecFields reads the named fields of each record, one batch at a time, and
+// passes every record that exists and is not forgotten to visit, in ids order.
+// After each batch it calls batchDone so the caller can trim what it keeps. It
+// returns how many IDs a lifecycle tombstone hides, and stops between batches
+// once ctx is done.
+func readVecFields(ctx context.Context, rdb *redis.Client, tenantID string, ids, fields []string, visit func(id string, data map[string]string), batchDone func()) (int, error) {
+	hidden := 0
+	for start := 0; start < len(ids); start += vecReadBatch {
+		if err := ctx.Err(); err != nil {
+			return hidden, err
+		}
+		batch := ids[start:min(start+vecReadBatch, len(ids))]
+		// One transaction per batch: a record deleted and stored again between
+		// the reads below must not look like a record without fields.
+		pipe := rdb.TxPipeline()
+		values := make([]*redis.SliceCmd, len(batch))
+		exists := make([]*redis.IntCmd, len(batch))
+		forgotten := make([]*redis.IntCmd, len(batch))
+		for i, id := range batch {
+			key := vecKey(tenantID, id)
+			values[i] = pipe.HMGet(ctx, key, fields...)
+			// HMGET answers all nils both for a missing hash and for one that
+			// has none of these fields. Only the second is a record.
+			exists[i] = pipe.Exists(ctx, key)
+			forgotten[i] = pipe.Exists(ctx, memoryTombstoneKey(tenantID, id))
+		}
+		// Any failed command fails the read, so a listing is never silently short.
+		if _, err := pipe.Exec(ctx); err != nil {
+			return hidden, fmt.Errorf("pipeline fetch: %w", err)
+		}
+		for i, id := range batch {
+			// Lifecycle tombstone: not counted, not listed.
+			if tombstoneHidden(forgotten[i]) {
+				hidden++
+				continue
+			}
+			if exists[i].Val() > 0 {
+				visit(id, hashFieldMap(fields, values[i].Val()))
+			}
+		}
+		batchDone()
+	}
+	return hidden, nil
+}
+
 // buildManifest scans the tenant's vector set and produces aggregate counts.
 // Shared by /memory/manifest and the tenant-aware discovery augmentation.
+// SMEMBERS keeps the total and the listing on one duplicate-free set of IDs;
+// only the records behind them are read in batches.
 func buildManifest(ctx context.Context, rdb *redis.Client, tenantID string) (map[string]interface{}, error) {
 	ids, err := rdb.SMembers(ctx, vecSetKey(tenantID)).Result()
 	if err != nil {
@@ -141,34 +197,12 @@ func buildManifest(ctx context.Context, rdb *redis.Client, tenantID string) (map
 		return out, nil
 	}
 
-	pipe := rdb.Pipeline()
-	cmds := make([]*redis.MapStringStringCmd, len(ids))
-	forgotten := make([]*redis.IntCmd, len(ids))
-	for i, id := range ids {
-		cmds[i] = pipe.HGetAll(ctx, vecKey(tenantID, id))
-		forgotten[i] = pipe.Exists(ctx, memoryTombstoneKey(tenantID, id))
-	}
-	if _, err := pipe.Exec(ctx); err != nil && err != redis.Nil {
-		return nil, fmt.Errorf("pipeline fetch: %w", err)
-	}
-
 	tagCounts := make(map[string]int)
 	agentCounts := make(map[string]int)
-	recent := make([]manifestRecentItem, 0, len(ids))
-	hidden := 0
+	recent := make([]manifestRecentItem, 0, manifestRecentLimit+vecReadBatch)
 	unknownCreatedAt := 0
 
-	for i, id := range ids {
-		// Lifecycle tombstone: not counted, not listed.
-		if tombstoneHidden(forgotten[i]) {
-			hidden++
-			continue
-		}
-		data, err := cmds[i].Result()
-		if err != nil || len(data) == 0 {
-			continue
-		}
-
+	hidden, err := readVecFields(ctx, rdb, tenantID, ids, manifestFields, func(id string, data map[string]string) {
 		tags := parseTags(data["tags"])
 		for _, t := range tags {
 			tagCounts[t]++
@@ -186,11 +220,12 @@ func buildManifest(ctx context.Context, rdb *redis.Client, tenantID string) (map
 			CreatedAt:      displayCreatedAt(data["created_at"]),
 			CreatedAtState: data["created_at_state"],
 		})
-	}
-
-	sortManifestRecent(recent)
-	if len(recent) > manifestRecentLimit {
-		recent = recent[:manifestRecentLimit]
+	}, func() {
+		sortManifestRecent(recent)
+		recent = recent[:min(len(recent), manifestRecentLimit)]
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	// Sort tag/agent counts: highest count first, stable name tiebreak.

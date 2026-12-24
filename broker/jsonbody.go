@@ -19,9 +19,10 @@
 //     413 for "too large" and 400 for "malformed".
 //
 // Apply via:
-//   var body MyRequestStruct
-//   if !decodeJSONBody(w, r, &body, defaultMaxJSONBody) { return }
-//   // ... body is populated and validated; proceed
+//
+//	var body MyRequestStruct
+//	if !decodeJSONBody(w, r, &body, defaultMaxJSONBody) { return }
+//	// ... body is populated and validated; proceed
 //
 // `disallowUnknownFields` is enabled — clients sending typos / extra fields
 // get a useful 400 instead of silently dropped data. Caller can wrap with a

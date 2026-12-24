@@ -60,6 +60,16 @@ initial self-hosted broker is `v0.6.1`. npm packages use `npm-v*` tags.
 
 ## Unreleased
 
+- Archiving never copies a forgotten memory into the vault. Keys loaded into a running Redis from
+  an older dump, or an older broker, can put a record back beside its tombstone; the background
+  sweeps, the vault flush and `POST /promote` moved it to the archived tier. They now leave it
+  alone. A ranked sweep no longer counts such a record toward its cut or
+  `demote_min_working_set`, or stops at it.
+- The automatic recall hook (1.3.0-oss.3) escapes `<` and `>` in recalled text, record IDs and
+  agent IDs, tells the model so, replaces control characters with spaces and keeps each record
+  on one line, so a stored memory can no longer close the `<heurchain-recall>` block that
+  marks it as untrusted. Re-run `connect` for each client to
+  replace an installed hook.
 - Vault archives may carry `created_at_state: unknown` when the original creation time is
   unavailable. Import, storage, export, manifest, search and agent context preserve that
   state instead of substituting import time; old-client `/store` updates keep it. Version-1
@@ -70,6 +80,14 @@ initial self-hosted broker is `v0.6.1`. npm packages use `npm-v*` tags.
   nonzero digits beyond nanoseconds and UTC years outside 0001-9999 before writing any
   records. Extra trailing zeros are accepted. An ordinary update of a
   record that has no creation time records it as unknown instead of stamping the update time.
+- Vault import reads a digit-only `created_at` by its length: 8 digits are a `YYYYMMDD` date in
+  UTC, 10 digits are Unix seconds and 13 digits are Unix milliseconds. Any integer was read as
+  seconds before, so `2024` and `20240115` restored as known dates in 1970. An impossible date, a
+  sign, a leading zero on an epoch value or any other length now fails preflight with the accepted
+  forms named, and nothing is written. Stored values are read as before. Export writes a stored
+  integer that import would refuse or date differently as RFC 3339, so the broker's own archives
+  stay restorable. To fix an archive that is now refused, see "Creation times in a Vault archive"
+  in docs/install.md.
 - A `manifest.json` that lacks `format`, `count` or `records`, or whose `active`/`archived`
   totals are not integers, is read strictly: blank creation times are rejected rather than
   restored as unknown, as for any malformed manifest.
@@ -81,6 +99,8 @@ initial self-hosted broker is `v0.6.1`. npm packages use `npm-v*` tags.
   `demote_fraction` of the dated and stale members together. A record that exists but cannot be
   scored still skips it. Importing an unknown creation time over a stored record that already
   has a known one keeps the known time.
+- `POST /promote` returns 409 instead of 500 when a memory keeps changing during the request
+  (retry it) or when its creation time is unknown. The memory stays active in both cases.
 - Prebuilt multi-arch broker images (linux/amd64, linux/arm64) on
   `ghcr.io/peterjohannmedina/heurchain-broker`; `docker compose up -d` pulls them and builds
   only as a fallback. The Dockerfile cross-compiles instead of emulating.
@@ -101,6 +121,15 @@ initial self-hosted broker is `v0.6.1`. npm packages use `npm-v*` tags.
 - Removing an agent's usage events preserves audit history and records the removal.
 - Cooperative query visibility uses the stored agent ID when explicit author provenance is absent.
 - Session recall lists active sessions, and linked writes keep replay available for the session TTL.
+- `GET /memory/manifest`, the tenant summary on `GET /` and `GET /agent/{agent_id}` read a
+  corpus in batches of 256 and leave embeddings in Redis. With a large synthetic tenant, one of
+  these calls could exhaust the broker's memory. `GET /agent/{agent_id}` also encodes its response
+  one memory at a time. Responses are unchanged.
+- MCP `tools/list` no longer advertises `"required": null` for `heurchain_space_list`; a tool
+  without required arguments omits the member, which strict MCP clients and JSON Schema
+  validators reject when it is `null`.
+- `POST /admin/tenants` (and `heurchain tenant`) stores the tenant and its first API key in one
+  transaction. A failed key write no longer leaves an active tenant with no usable key.
 
 ## [0.6.1-oss.1] - 2026-11-10
 

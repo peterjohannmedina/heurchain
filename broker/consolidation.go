@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -372,6 +373,10 @@ func RunConsolidationWorker(ctx context.Context, rdb *redis.Client, db *sql.DB, 
 	}()
 }
 
+// errPromoteUndated reports an explicit promotion of a record whose creation
+// time is unknown. It has no age, so it cannot be scored.
+var errPromoteUndated = errors.New("memory has no known creation time; promotion not evaluated")
+
 // promoteSingleDoc reads a doc, computes activation, promotes if below threshold,
 // and returns (promoted, activation, err).
 //
@@ -391,17 +396,16 @@ func promoteSingleDoc(ctx context.Context, rdb *redis.Client, tenantID, docID st
 // promoteSingleDocOnce makes one scored decision. decided is false only when
 // the conditional move found the record changed since it was read.
 func promoteSingleDocOnce(ctx context.Context, rdb *redis.Client, tenantID, docID string) (moved bool, ai float64, decided bool, err error) {
-	key := vecKey(tenantID, docID)
-	data, err := rdb.HGetAll(ctx, key).Result()
+	data, tier, err := readMemoryFields(ctx, rdb, tenantID, docID)
 	if err != nil {
 		return false, 0, true, err
 	}
-	if len(data) == 0 {
-		return false, 0, true, fmt.Errorf("document not found")
+	if tier != "active" {
+		return false, 0, true, fmt.Errorf("active document not found")
 	}
 
 	if data["created_at_state"] == "unknown" {
-		return false, 0, true, fmt.Errorf("unknown created_at is not scorable")
+		return false, 0, true, errPromoteUndated
 	}
 	createdAtStr := data["created_at"]
 	if createdAtStr == "" {
@@ -498,14 +502,34 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 
 	promoted, activationScore, err := promoteSingleDoc(ctx, s.rdb, tenantID, req.DocID)
 	if err != nil {
+		// The record may be missing, forgotten or archived, including by another
+		// writer after this request read it. That is not a server failure.
+		if writePromoteInactive(ctx, w, s.rdb, tenantID, req.DocID) {
+			return
+		}
+		// Still active, but it changed on every attempt. Nothing moved.
+		if errors.Is(err, errMemoryConflict) {
+			jsonError(w, "memory changed during promotion; retry the request", http.StatusConflict)
+			return
+		}
+		if errors.Is(err, errPromoteUndated) {
+			jsonError(w, err.Error(), http.StatusConflict)
+			return
+		}
 		log.Printf("promote error tenant=%s doc=%s: %v", tenantID, req.DocID, err)
 		jsonError(w, "promotion failed", http.StatusInternalServerError)
 		return
 	}
 
+	// A never-accessed record scores -Inf. Keep the completed move visible
+	// in the JSON receipt without changing the score used for comparison.
+	var reported any = activationScore
+	if math.IsInf(activationScore, 0) || math.IsNaN(activationScore) {
+		reported = nil
+	}
 	respondJSON(w, map[string]interface{}{
 		"promoted":   promoted,
-		"activation": activationScore,
+		"activation": reported,
 	})
 }
 
@@ -516,4 +540,22 @@ func activationAgeSeconds(asOf, created time.Time) float64 {
 	seconds := float64(asOf.Unix()) - float64(created.Unix())
 	fraction := float64(asOf.Nanosecond()-created.Nanosecond()) / 1e9
 	return max(0, seconds+fraction)
+}
+
+// writePromoteInactive answers a failed promotion from the same tier-aware
+// read as memory get. A missing or forgotten ID is 404. An archived ID is an
+// idempotent retry: nothing moved and no score applies. It returns false, so
+// the caller reports the original failure, while the record is still active
+// or the read itself fails.
+func writePromoteInactive(ctx context.Context, w http.ResponseWriter, rdb *redis.Client, tenantID, docID string) bool {
+	_, tier, err := readMemoryFields(ctx, rdb, tenantID, docID)
+	switch {
+	case errors.Is(err, errMemoryNotFound), errors.Is(err, errMemoryForgotten):
+		jsonError(w, "memory not found", http.StatusNotFound)
+	case err == nil && tier == "archived":
+		respondJSON(w, map[string]any{"promoted": false, "reason": "already_vaulted", "activation": nil})
+	default:
+		return false
+	}
+	return true
 }

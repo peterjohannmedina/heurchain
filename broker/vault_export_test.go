@@ -208,6 +208,33 @@ func TestVaultExportIncludesTextForVaultedRecords(t *testing.T) {
 	}
 }
 
+func TestVaultRoundTripNonStringTextMetadata(t *testing.T) {
+	source := newRecallFixture(t)
+	const metadata = `{"text":{"language":"en","pages":3}}`
+	bodies := map[string]string{"document": "fixture body", "vector": ""}
+	for id, body := range bodies {
+		w := source.call(t, "/store", map[string]interface{}{
+			"id": id, "text": body, "embedding": []float32{1, 0},
+			"metadata": json.RawMessage(metadata),
+		})
+		if w.Code != http.StatusOK {
+			t.Fatal(w.Body.String())
+		}
+	}
+
+	archive := exportVault(t, source.s, "t1")
+	target := newRecallFixture(t)
+	if receipt := importArchive(t, target.s, "t1", archive); receipt["imported"] != len(bodies) {
+		t.Fatalf("restore: %v", receipt)
+	}
+	for id, body := range bodies {
+		fields := target.s.rdb.HGetAll(context.Background(), vecKey("t1", id)).Val()
+		if fields["text"] != body || fields["metadata"] != metadata {
+			t.Errorf("%s restored text=%q metadata=%s", id, fields["text"], fields["metadata"])
+		}
+	}
+}
+
 func TestVaultRecordText(t *testing.T) {
 	for _, tc := range []struct {
 		name string
