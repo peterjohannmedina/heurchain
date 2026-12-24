@@ -246,8 +246,14 @@ func consolidateTenant(ctx context.Context, rdb *redis.Client, tenantID string) 
 					continue
 				}
 
-				if err := vaultDoc(ctx, rdb, tenantID, docID); err != nil {
+				selected := activationFields(data)
+				moved, err := vaultSelectedDoc(ctx, rdb, tenantID, docID, 0, &selected)
+				if err != nil {
 					log.Printf("consolidation: promotion failed %s: %v", key, err)
+					continue
+				}
+				if !moved {
+					// Read, replaced or moved since it was scored.
 					continue
 				}
 				log.Printf("consolidation: promoted doc %s for tenant %s (A_i=%.4f)", docID, tenantID, ai)
@@ -368,22 +374,42 @@ func RunConsolidationWorker(ctx context.Context, rdb *redis.Client, db *sql.DB, 
 
 // promoteSingleDoc reads a doc, computes activation, promotes if below threshold,
 // and returns (promoted, activation, err).
+//
+// The move is conditional on the fields the score was computed from. If the
+// record is read or replaced in between, it is re-read and decided again, so
+// a record that just became hot is never archived on its old score.
 func promoteSingleDoc(ctx context.Context, rdb *redis.Client, tenantID, docID string) (bool, float64, error) {
+	for attempt := 0; attempt < 3; attempt++ {
+		moved, ai, decided, err := promoteSingleDocOnce(ctx, rdb, tenantID, docID)
+		if err != nil || decided {
+			return moved, ai, err
+		}
+	}
+	return false, 0, fmt.Errorf("%w: activation changed during promotion", errMemoryConflict)
+}
+
+// promoteSingleDocOnce makes one scored decision. decided is false only when
+// the conditional move found the record changed since it was read.
+func promoteSingleDocOnce(ctx context.Context, rdb *redis.Client, tenantID, docID string) (moved bool, ai float64, decided bool, err error) {
 	key := vecKey(tenantID, docID)
 	data, err := rdb.HGetAll(ctx, key).Result()
 	if err != nil {
-		return false, 0, err
+		return false, 0, true, err
 	}
-	if len(data) == 0 {
-		return false, 0, fmt.Errorf("document not found")
+	forgotten, err := memoryForgotten(ctx, rdb, tenantID, docID)
+	if err != nil {
+		return false, 0, true, err
+	}
+	if len(data) == 0 || forgotten {
+		return false, 0, true, fmt.Errorf("document not found")
 	}
 
 	if data["created_at_state"] == "unknown" {
-		return false, 0, fmt.Errorf("unknown created_at is not scorable")
+		return false, 0, true, fmt.Errorf("unknown created_at is not scorable")
 	}
 	createdAtStr := data["created_at"]
 	if createdAtStr == "" {
-		return false, 0, fmt.Errorf("missing created_at")
+		return false, 0, true, fmt.Errorf("missing created_at")
 	}
 
 	var createdAt time.Time
@@ -392,7 +418,7 @@ func promoteSingleDoc(ctx context.Context, rdb *redis.Client, tenantID, docID st
 	} else if unixSec, err := strconv.ParseInt(createdAtStr, 10, 64); err == nil {
 		createdAt = time.Unix(unixSec, 0)
 	} else {
-		return false, 0, fmt.Errorf("invalid created_at: %s", createdAtStr)
+		return false, 0, true, fmt.Errorf("invalid created_at: %s", createdAtStr)
 	}
 
 	ageSeconds := activationAgeSeconds(time.Now(), createdAt)
@@ -400,20 +426,22 @@ func promoteSingleDoc(ctx context.Context, rdb *redis.Client, tenantID, docID st
 	accessCount := activationAccessCount(data)
 
 	namespace := data["namespace"]
-	ai := activation(accessCount, ageSeconds, namespace)
+	ai = activation(accessCount, ageSeconds, namespace)
 
 	// Deliberately NOT gated on PromoteLive: this is the single-document
 	// /promote endpoint, an explicit operator action on a named doc. The
 	// dry-run flag governs the unattended sweep, which acts on the whole
 	// corpus without anyone asking.
 	if ai < consolidationCfg.PromotionThreshold {
-		if err := vaultDoc(ctx, rdb, tenantID, docID); err != nil {
-			return false, ai, err
+		selected := activationFields(data)
+		moved, err := vaultSelectedDoc(ctx, rdb, tenantID, docID, 0, &selected)
+		if err != nil {
+			return false, ai, true, err
 		}
-		return true, ai, nil
+		return moved, ai, moved, nil
 	}
 
-	return false, ai, nil
+	return false, ai, true, nil
 }
 
 // handlePromote POST /promote body: {doc_id, tenant_id}
