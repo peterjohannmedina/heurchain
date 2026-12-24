@@ -100,12 +100,13 @@ func keepLowest(h *candidateHeap, c demoteCandidate, limit int) {
 }
 
 // scanActivations streams a tenant's live documents and returns the
-// `limit` lowest-activation candidates, plus the total documents scanned.
+// `limit` lowest-activation candidates, plus the number of live
+// documents scanned and of set members hidden by a lifecycle tombstone.
 //
 // Read-only: no key is written or deleted here. Ranking is deliberately
 // separated from acting on the ranking so the caller can log, dry-run, or
 // bail without a partially-demoted corpus.
-func scanActivations(ctx context.Context, rdb *redis.Client, tenantID string, limit int) (candidateHeap, int, error) {
+func scanActivations(ctx context.Context, rdb *redis.Client, tenantID string, limit int) (h candidateHeap, scanned, forgotten int, err error) {
 	// SSCAN the tenant's own vec set rather than SCAN-ing the keyspace by
 	// pattern. SCAN's cost is O(total keys in the database), not O(matches):
 	// production holds ~481k keys of which one tenant owns 737, so a pattern
@@ -114,11 +115,10 @@ func scanActivations(ctx context.Context, rdb *redis.Client, tenantID string, li
 	// only 98 documents.
 	//
 	// SSCAN also pages, so a large set never materialises in one reply.
-	h := candidateHeap{}
+	h = candidateHeap{}
 	heap.Init(&h)
 	// Use one instant for the entire ranking, independent of page latency.
 	asOf := time.Now()
-	scanned := 0
 	seen := seenIDs{}
 	var cursor uint64
 	const pageSize = int64(200)
@@ -127,18 +127,19 @@ func scanActivations(ctx context.Context, rdb *redis.Client, tenantID string, li
 		// The per-tenant deadline is the exit condition, checked between pages
 		// so it actually takes effect.
 		if err := ctx.Err(); err != nil {
-			return h, scanned, ctx.Err()
+			return h, scanned, forgotten, ctx.Err()
 		}
 
 		ids, next, err := rdb.SScan(ctx, vecSetKey(tenantID), cursor, "", pageSize).Result()
 		if err != nil {
-			return h, scanned, fmt.Errorf("sscan tenant %s: %w", tenantID, err)
+			return h, scanned, forgotten, fmt.Errorf("sscan tenant %s: %w", tenantID, err)
 		}
 
 		if len(ids) > 0 {
 			pipe := rdb.Pipeline()
 			cmds := make([]*redis.SliceCmd, len(ids))
 			hasEmbedding := make([]*redis.BoolCmd, len(ids))
+			tombstones := make([]*redis.IntCmd, len(ids))
 			for i, id := range ids {
 				// Only the three fields activation needs, plus the write
 				// revision the move rechecks — HGetAll would pull the embedding
@@ -147,13 +148,20 @@ func scanActivations(ctx context.Context, rdb *redis.Client, tenantID string, li
 				key := vecKey(tenantID, id)
 				cmds[i] = pipe.HMGet(ctx, key, "created_at", "access_count", "namespace", "index_revision")
 				hasEmbedding[i] = pipe.HExists(ctx, key, "embedding")
+				tombstones[i] = pipe.Exists(ctx, memoryTombstoneKey(tenantID, id))
 			}
 			if _, err := pipe.Exec(ctx); err != nil {
-				return h, scanned, fmt.Errorf("read activation page: %w", err)
+				return h, scanned, forgotten, fmt.Errorf("read activation page: %w", err)
 			}
 
 			for i, id := range ids {
 				if !seen.add(id) {
+					continue
+				}
+				if tombstoneHidden(tombstones[i]) {
+					// Residue of a forgotten memory. The move would refuse it,
+					// so it must not take a place in the cut.
+					forgotten++
 					continue
 				}
 				vals := cmds[i].Val()
@@ -165,7 +173,7 @@ func scanActivations(ctx context.Context, rdb *redis.Client, tenantID string, li
 				// would push the entire cut onto the dated records.
 				createdAt, ok := parseCreatedAt(asString(vals[0]))
 				if !ok || !hasEmbedding[i].Val() {
-					return h, scanned, fmt.Errorf("active record %s has missing or unreadable fields", id)
+					return h, scanned, forgotten, fmt.Errorf("active record %s has missing or unreadable fields", id)
 				}
 				age := activationAgeSeconds(asOf, createdAt)
 				ac := 0
@@ -197,7 +205,7 @@ func scanActivations(ctx context.Context, rdb *redis.Client, tenantID string, li
 		}
 		time.Sleep(10 * time.Millisecond) // yield, as consolidateTenant does
 	}
-	return h, scanned, nil
+	return h, scanned, forgotten, nil
 }
 
 // activationRanked is activation() with the -Inf special case removed.
@@ -297,7 +305,7 @@ func consolidateTenantRanked(ctx context.Context, rdb *redis.Client, tenantID st
 		return 0, nil // corpus too small for the fraction to select anything
 	}
 
-	h, scanned, err := scanActivations(ctx, rdb, tenantID, want)
+	h, scanned, forgotten, err := scanActivations(ctx, rdb, tenantID, want)
 	consolidationMetrics.rankScanned.Add(uint64(scanned))
 	if err != nil {
 		consolidationMetrics.rankIncomplete.Add(1)
@@ -316,18 +324,25 @@ func consolidateTenantRanked(ctx context.Context, rdb *redis.Client, tenantID st
 	if ctx.Err() != nil {
 		return 0, nil
 	}
-	if err != nil || int64(scanned) != total || current != total {
+	if err != nil || int64(scanned+forgotten) != total || current != total {
 		consolidationMetrics.rankIncomplete.Add(1)
 		return 0, fmt.Errorf("%w: expected %d active records, validated %d, current cardinality %d (error: %v)",
-			errRankSweepSkipped, total, scanned, current, err)
+			errRankSweepSkipped, total, scanned+forgotten, current, err)
 	}
 
-	if floor > 0 && want > scanned-floor {
-		consolidationMetrics.rankFloorHeld.Add(1)
-		want = scanned - floor
-		for h.Len() > want {
-			heap.Pop(&h)
+	// Leftovers of forgotten memories are set members but not working memory:
+	// size the cut and the floor on the live records alone.
+	want = min(want, int(float64(scanned)*consolidationCfg.DemoteFraction))
+	moveFloor := floor
+	if floor > 0 {
+		moveFloor += forgotten // the move compares with the whole set
+		if want > scanned-floor {
+			consolidationMetrics.rankFloorHeld.Add(1)
+			want = max(scanned-floor, 0)
 		}
+	}
+	for h.Len() > want {
+		heap.Pop(&h)
 	}
 
 	demoted := 0
@@ -341,7 +356,7 @@ func consolidateTenantRanked(ctx context.Context, rdb *redis.Client, tenantID st
 				c.docID, tenantID, c.activation, c.namespace, c.accessCnt)
 			continue
 		}
-		moved, err := vaultSelectedDoc(ctx, rdb, tenantID, c.docID, floor, &c.selected)
+		moved, err := vaultSelectedDoc(ctx, rdb, tenantID, c.docID, moveFloor, &c.selected)
 		if err != nil {
 			log.Printf("consolidation: promotion failed %s/%s: %v", tenantID, c.docID, err)
 			continue

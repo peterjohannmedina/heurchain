@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -396,7 +397,11 @@ func promoteSingleDocOnce(ctx context.Context, rdb *redis.Client, tenantID, docI
 	if err != nil {
 		return false, 0, true, err
 	}
-	if len(data) == 0 {
+	forgotten, err := memoryForgotten(ctx, rdb, tenantID, docID)
+	if err != nil {
+		return false, 0, true, err
+	}
+	if len(data) == 0 || forgotten {
 		return false, 0, true, fmt.Errorf("document not found")
 	}
 
@@ -498,14 +503,25 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 
 	promoted, activationScore, err := promoteSingleDoc(ctx, s.rdb, tenantID, req.DocID)
 	if err != nil {
+		// The record may be missing, forgotten or archived, including by another
+		// writer after this request read it. That is not a server failure.
+		if writePromoteInactive(ctx, w, s.rdb, tenantID, req.DocID) {
+			return
+		}
 		log.Printf("promote error tenant=%s doc=%s: %v", tenantID, req.DocID, err)
 		jsonError(w, "promotion failed", http.StatusInternalServerError)
 		return
 	}
 
+	// A never-accessed record scores -Inf. Keep the completed move visible
+	// in the JSON receipt without changing the score used for comparison.
+	var reported any = activationScore
+	if math.IsInf(activationScore, 0) || math.IsNaN(activationScore) {
+		reported = nil
+	}
 	respondJSON(w, map[string]interface{}{
 		"promoted":   promoted,
-		"activation": activationScore,
+		"activation": reported,
 	})
 }
 
@@ -516,4 +532,22 @@ func activationAgeSeconds(asOf, created time.Time) float64 {
 	seconds := float64(asOf.Unix()) - float64(created.Unix())
 	fraction := float64(asOf.Nanosecond()-created.Nanosecond()) / 1e9
 	return max(0, seconds+fraction)
+}
+
+// writePromoteInactive answers a failed promotion from the same tier-aware
+// read as memory get. A missing or forgotten ID is 404. An archived ID is an
+// idempotent retry: nothing moved and no score applies. It returns false, so
+// the caller reports the original failure, while the record is still active
+// or the read itself fails.
+func writePromoteInactive(ctx context.Context, w http.ResponseWriter, rdb *redis.Client, tenantID, docID string) bool {
+	_, tier, err := readMemoryFields(ctx, rdb, tenantID, docID)
+	switch {
+	case errors.Is(err, errMemoryNotFound), errors.Is(err, errMemoryForgotten):
+		jsonError(w, "memory not found", http.StatusNotFound)
+	case err == nil && tier == "archived":
+		respondJSON(w, map[string]any{"promoted": false, "reason": "already_vaulted", "activation": nil})
+	default:
+		return false
+	}
+	return true
 }

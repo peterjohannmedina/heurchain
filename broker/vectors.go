@@ -14,6 +14,7 @@ import (
 )
 
 type storedVector struct {
+	protectActive    bool                // Vault restore must not replace a concurrent active write.
 	RecordKind       string              `json:"-"`
 	ExpectedRevision *int64              `json:"-"`
 	ChangeReason     string              `json:"-"`

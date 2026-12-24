@@ -60,6 +60,11 @@ initial self-hosted broker is `v0.6.1`. npm packages use `npm-v*` tags.
 
 ## Unreleased
 
+- Archiving never copies a forgotten memory into the vault. Keys loaded into a running Redis from
+  an older dump, or an older broker, can put a record back beside its tombstone; the background
+  sweeps, the vault flush and `POST /promote` moved it to the archived tier. They now leave it
+  alone. A ranked sweep no longer counts such a record toward its cut or
+  `demote_min_working_set`, or stops at it.
 - The automatic recall hook (1.3.0-oss.3) escapes `<` and `>` in recalled text, record IDs and
   agent IDs, tells the model so, replaces control characters with spaces and keeps each record
   on one line, so a stored memory can no longer close the `<heurchain-recall>` block that
@@ -114,6 +119,8 @@ initial self-hosted broker is `v0.6.1`. npm packages use `npm-v*` tags.
   returns, or in small batches when a metadata filter needs them. With a large synthetic tenant,
   one query could exhaust the broker's memory. The response is encoded one result at a
   time. Results with equal scores are now ordered by ID; their order was arbitrary.
+- `POST /admin/tenants` (and `heurchain tenant`) stores the tenant and its first API key in one
+  transaction. A failed key write no longer leaves an active tenant with no usable key.
 
 ## [0.6.1-oss.1] - 2026-11-10
 
