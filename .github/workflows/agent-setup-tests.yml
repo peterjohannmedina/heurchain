@@ -21,6 +21,7 @@ on:
       - "tools/readme-banner.test.mjs"
       - "docs/charts/**"
       - ".github/workflows/agent-setup-tests.yml"
+  workflow_call: # npm-publish.yml publishes only if this passes
   workflow_dispatch:
 
 permissions:
