@@ -390,11 +390,10 @@ func TestSemanticRevisionKeepsLegacyHashForKnownRecords(t *testing.T) {
 	}
 }
 
-// Ranked demotion requires a complete scan in which every active record has a
-// readable creation time. How undated records take part in the relative cut is
-// not decided, so an unknown-age record fails the scan exactly as a record with
-// no created_at always has, and the caller skips the tenant's ranked sweep.
-func TestScanActivationsRejectsUnknownTimeRecord(t *testing.T) {
+// A record explicitly marked as having an unknown creation time is counted but
+// never becomes a candidate. A record with neither a readable creation time nor
+// that marker still fails the scan.
+func TestScanActivationsCountsUnknownTimeRecord(t *testing.T) {
 	ctx := context.Background()
 	rdb := newTestRedis(t)
 	if err := storeVec(ctx, rdb, "t1", storedVector{
@@ -409,12 +408,16 @@ func TestScanActivationsRejectsUnknownTimeRecord(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	_, scanned, _, err := scanActivations(ctx, rdb, "t1", 10)
-	if err == nil || !strings.Contains(err.Error(), "active record unknown has missing or unreadable fields") {
-		t.Fatalf("scan error = %v, want the unknown-age record rejected", err)
+	h, pop, err := scanActivations(ctx, rdb, "t1", 10)
+	if err != nil || pop != (rankPopulation{dated: 1, undated: 1}) || len(h) != 1 || h[0].docID != "known" {
+		t.Fatalf("candidates %v, population %+v, error %v; want only the known record ranked", h, pop, err)
 	}
-	if scanned >= 2 {
-		t.Fatalf("scanned = %d; the unknown-age record must not count as validated", scanned)
+	if err := rdb.HDel(ctx, vecKey("t1", "unknown"), "created_at_state").Err(); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = scanActivations(ctx, rdb, "t1", 10)
+	if err == nil || !strings.Contains(err.Error(), "active record unknown has missing or unreadable fields") {
+		t.Fatalf("scan error = %v, want the unmarked record rejected", err)
 	}
 }
 

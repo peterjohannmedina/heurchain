@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -346,12 +345,11 @@ func TestLegacyRecordUpdateDoesNotInventCreatedAt(t *testing.T) {
 	}
 }
 
-// A tenant holding both dated and undated active records must not have the
-// relative cut decided for it. With 3 dated and 7 undated records and a 0.3
-// fraction, exempting the undated records would vault all 3 dated ones. Until
-// undated demotion is decided, the ranked sweep skips the tenant instead, as
-// it does for any record without a readable creation time.
-func TestRankCutSkipsTenantWithUndatedRecords(t *testing.T) {
+// Undated records are exempt from the relative cut, and must not deepen it for
+// the dated ones. With 3 dated and 7 undated records and a 0.3 fraction, a cut
+// sized over all 10 would vault every dated record. Sized over the 3 dated
+// ones, it selects nothing.
+func TestRankCutUndatedRecordsDoNotDeepenTheCut(t *testing.T) {
 	ctx := context.Background()
 	rdb := newTestRedis(t)
 	const tenant = "t1"
@@ -387,11 +385,11 @@ func TestRankCutSkipsTenantWithUndatedRecords(t *testing.T) {
 	incomplete := consolidationMetrics.rankIncomplete.Load()
 	promotions := consolidationMetrics.promotions.Load()
 	n, err := consolidateTenantRanked(ctx, rdb, tenant)
-	if n != 0 || !errors.Is(err, errRankSweepSkipped) {
-		t.Fatalf("moved=%d error=%v; want the sweep skipped with nothing moved", n, err)
+	if n != 0 || err != nil {
+		t.Fatalf("moved=%d error=%v; want a completed sweep with nothing moved", n, err)
 	}
-	if got := consolidationMetrics.rankIncomplete.Load() - incomplete; got != 1 {
-		t.Errorf("rank_incomplete rose by %d, want 1", got)
+	if got := consolidationMetrics.rankIncomplete.Load() - incomplete; got != 0 {
+		t.Errorf("rank_incomplete rose by %d, want 0", got)
 	}
 	if got := consolidationMetrics.promotions.Load() - promotions; got != 0 {
 		t.Errorf("promotions rose by %d, want 0", got)

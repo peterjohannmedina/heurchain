@@ -40,7 +40,7 @@ type ConsolidationConfig struct {
 	DemoteFloor int
 
 	// DemoteMinWorkingSet is the smallest active set the rank cut may leave
-	// behind. 0 disables the floor.
+	// behind, undated records included. 0 disables the floor.
 	DemoteMinWorkingSet int
 }
 
