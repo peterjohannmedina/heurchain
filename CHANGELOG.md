@@ -60,6 +60,10 @@ initial self-hosted broker is `v0.6.1`. npm packages use `npm-v*` tags.
 
 ## Unreleased
 
+- `GET /admin/index/presence` is a read-only admin diagnostic that reports whether Qdrant
+  returned a point under the expected owner for each eligible member of one tenant's active
+  set. It observes at most 64 members, refuses ambiguous or changing evidence, and never
+  counts a backend error as a missing point.
 - Vault restore no longer replaces or reactivates a memory that is in the archived tier.
   Before, an older backup overwrote the newer archived body and was reported as an
   ordinary import. The archived record is now left unchanged and counted in `skipped`; a
