@@ -216,46 +216,77 @@ type agentMemoryItem struct {
 	CreatedAtState string                 `json:"created_at_state,omitempty"`
 }
 
+// agentMemoryFields adds the bodies, read only for the memories returned.
+var agentMemoryFields = append([]string{"text", "metadata"}, manifestFields...)
+
+// agentListAttempts bounds how often a listing cut short by concurrent forgets
+// is ranked again.
+const agentListAttempts = 3
+
+// recentAgentMemories lists an agent's newest memories, at most limit.
 func recentAgentMemories(ctx context.Context, rdb *redis.Client, tenantID, agentID string, limit int) ([]agentMemoryItem, error) {
+	for attempt := 1; ; attempt++ {
+		items, short, err := scanAgentMemories(ctx, rdb, tenantID, agentID, limit)
+		if err != nil || !short || attempt == agentListAttempts {
+			return items, err
+		}
+	}
+}
+
+// scanAgentMemories ranks the corpus on small fields and then reads the newest
+// in full. short reports that so many of them disappeared in between that the
+// list is not full although older memories were left out.
+func scanAgentMemories(ctx context.Context, rdb *redis.Client, tenantID, agentID string, limit int) (items []agentMemoryItem, short bool, err error) {
 	ids, err := rdb.SMembers(ctx, vecSetKey(tenantID)).Result()
 	if err != nil {
-		return nil, fmt.Errorf("list vectors: %w", err)
-	}
-	if len(ids) == 0 {
-		return []agentMemoryItem{}, nil
+		return nil, false, fmt.Errorf("list vectors: %w", err)
 	}
 
-	pipe := rdb.Pipeline()
-	cmds := make([]*redis.MapStringStringCmd, len(ids))
-	forgotten := make([]*redis.IntCmd, len(ids))
-	for i, id := range ids {
-		cmds[i] = pipe.HGetAll(ctx, vecKey(tenantID, id))
-		forgotten[i] = pipe.Exists(ctx, memoryTombstoneKey(tenantID, id))
+	// Keep runners-up as well, so a memory forgotten or moved before its body is
+	// read is replaced by the next newest.
+	keep, truncated := limit+vecReadBatch, false
+	ranked := make([]manifestRecentItem, 0, keep+vecReadBatch)
+	if _, err := readVecFields(ctx, rdb, tenantID, ids, manifestFields, func(id string, data map[string]string) {
+		if data["agent_id"] == agentID {
+			ranked = append(ranked, manifestRecentItem{ID: id, CreatedAt: displayCreatedAt(data["created_at"])})
+		}
+	}, func() {
+		if len(ranked) > keep {
+			sortManifestRecent(ranked)
+			ranked, truncated = ranked[:keep], true
+		}
+	}); err != nil {
+		return nil, false, err
 	}
-	if _, err := pipe.Exec(ctx); err != nil && err != redis.Nil {
-		return nil, fmt.Errorf("fetch vectors: %w", err)
-	}
+	sortManifestRecent(ranked)
 
-	items := make([]agentMemoryItem, 0, limit)
-	for i, id := range ids {
-		if tombstoneHidden(forgotten[i]) {
-			continue // lifecycle tombstone
+	items = make([]agentMemoryItem, 0, limit)
+	for len(ranked) > 0 && len(items) < limit {
+		next := make([]string, min(len(ranked), limit-len(items)))
+		for i := range next {
+			next[i] = ranked[i].ID
 		}
-		data, err := cmds[i].Result()
-		if err != nil || len(data) == 0 || data["agent_id"] != agentID {
-			continue
+		ranked = ranked[len(next):]
+		// Every field comes from this read, so a memory corrected since it was
+		// ranked is returned whole, never as a mix of two revisions.
+		if _, err := readVecFields(ctx, rdb, tenantID, next, agentMemoryFields, func(id string, data map[string]string) {
+			if data["agent_id"] != agentID {
+				return
+			}
+			item := agentMemoryItem{
+				ID:             id,
+				Text:           data["text"],
+				Tags:           parseTags(data["tags"]),
+				CreatedAt:      displayCreatedAt(data["created_at"]),
+				CreatedAtState: data["created_at_state"],
+			}
+			if raw := data["metadata"]; raw != "" {
+				_ = json.Unmarshal([]byte(raw), &item.Metadata)
+			}
+			items = append(items, item)
+		}, func() {}); err != nil {
+			return nil, false, err
 		}
-		item := agentMemoryItem{
-			ID:             id,
-			Text:           data["text"],
-			Tags:           parseTags(data["tags"]),
-			CreatedAt:      displayCreatedAt(data["created_at"]),
-			CreatedAtState: data["created_at_state"],
-		}
-		if raw := data["metadata"]; raw != "" {
-			_ = json.Unmarshal([]byte(raw), &item.Metadata)
-		}
-		items = append(items, item)
 	}
 
 	sort.Slice(items, func(i, j int) bool {
@@ -264,10 +295,7 @@ func recentAgentMemories(ctx context.Context, rdb *redis.Client, tenantID, agent
 		}
 		return items[i].ID < items[j].ID
 	})
-	if len(items) > limit {
-		items = items[:limit]
-	}
-	return items, nil
+	return items, truncated && len(items) < limit, nil
 }
 
 func parseAgentPath(path string) (agentID string, recall bool, ok bool) {
@@ -495,11 +523,10 @@ func (s *Server) handleAgentRecall(w http.ResponseWriter, r *http.Request) {
 			jsonError(w, "agent memories failed", http.StatusInternalServerError)
 			return
 		}
-		respondJSON(w, map[string]interface{}{
+		respondJSONItems(w, map[string]interface{}{
 			"agent_id": agentName,
 			"count":    len(items),
-			"items":    items,
-		})
+		}, "items", items)
 		return
 	}
 

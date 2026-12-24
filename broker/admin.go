@@ -77,7 +77,16 @@ func provisionTenant(ctx context.Context, db *sql.DB, pr ProvisionRequest) (tena
 
 	now := time.Now().UTC().Format(time.RFC3339)
 
-	_, err = db.ExecContext(ctx,
+	// The tenant and its first key commit together. The raw key is returned
+	// only once and no admin route issues a key for an existing tenant, so a
+	// tenant row committed without its key would be active but unusable.
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", "", fmt.Errorf("begin provision: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	_, err = tx.ExecContext(ctx,
 		`INSERT INTO tenants (id, name, email, status, created_at)
 		 VALUES (?, ?, ?, ?, ?)`,
 		tenantID, pr.Name, pr.Email, "active", now,
@@ -86,7 +95,7 @@ func provisionTenant(ctx context.Context, db *sql.DB, pr ProvisionRequest) (tena
 		return "", "", fmt.Errorf("insert tenant: %w", err)
 	}
 
-	_, err = db.ExecContext(ctx,
+	_, err = tx.ExecContext(ctx,
 		`INSERT INTO api_keys (tenant_id, key_hash, name, created_at) VALUES (?, ?, ?, ?)`,
 		tenantID, string(hash), "default", now,
 	)
@@ -94,6 +103,9 @@ func provisionTenant(ctx context.Context, db *sql.DB, pr ProvisionRequest) (tena
 		return "", "", fmt.Errorf("insert api key: %w", err)
 	}
 
+	if err = tx.Commit(); err != nil {
+		return "", "", fmt.Errorf("commit provision: %w", err)
+	}
 	return tenantID, rawKey, nil
 }
 

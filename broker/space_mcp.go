@@ -254,9 +254,15 @@ func init() {
 		if !known {
 			panic("space tool not registered in spaceToolSpecs: " + name)
 		}
+		inputSchema := map[string]interface{}{"type": "object", "properties": props, "additionalProperties": false}
+		// A nil slice marshals as "required": null, which strict MCP clients
+		// reject; a tool without required arguments omits the member.
+		if len(required) > 0 {
+			inputSchema["required"] = required
+		}
 		mcpToolList = append(mcpToolList, map[string]interface{}{
 			"name": name, "description": description,
-			"inputSchema": map[string]interface{}{"type": "object", "properties": props, "required": required, "additionalProperties": false},
+			"inputSchema": inputSchema,
 			"annotations": map[string]interface{}{"readOnlyHint": readOnly, "destructiveHint": destructive, "openWorldHint": false},
 		})
 	}

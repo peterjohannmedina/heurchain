@@ -17,7 +17,12 @@
 #
 # Every port is published on 127.0.0.1 only. Put a TLS reverse proxy in front
 # of the broker before exposing it to other machines (see docs/install.md).
-name: heurchain
+#
+# Compose project: heurchain unless HEURCHAIN_PROJECT is set in deploy/.env. The
+# project name prefixes every container and volume, so a second stack on this
+# machine needs its own name (and its own HEURCHAIN_PORT). Changing the name of an
+# existing stack points it at new, empty volumes.
+name: ${HEURCHAIN_PROJECT:-heurchain}
 
 include:
   - path: ${HEURCHAIN_EMBEDDER_COMPOSE:-compose.ollama.yaml}

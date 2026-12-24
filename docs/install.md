@@ -347,8 +347,214 @@ Stop or quiesce the broker before taking backups so the stores reflect the same 
   `vault.path` setting is accepted for compatibility and has no effect.
 - Back up SQLite with `sqlite3 /var/lib/heurchain/broker.db ".backup broker-backup.db"`.
 
-Qdrant vectors can be rebuilt from Redis by re-embedding, but backing up the `qdrant-data`
-volume avoids that cost.
+That SQLite path is for a native install. On Compose the database is inside the
+`broker-data` volume and the broker image has no `sqlite3`, so stop the stack, copy the
+three stores out, and run `sqlite3` on the copy:
+
+```bash
+BACKUP="heurchain-backup-$(date +%Y%m%d-%H%M%S)" &&
+  (umask 077 && mkdir "$BACKUP") &&
+  docker compose -f deploy/compose.yaml stop &&
+  docker compose -f deploy/compose.yaml cp redis:/data "$BACKUP/redis-data" &&
+  docker compose -f deploy/compose.yaml cp broker:/var/lib/heurchain "$BACKUP/broker-data" &&
+  docker compose -f deploy/compose.yaml cp qdrant:/qdrant/storage "$BACKUP/qdrant-data" &&
+  sqlite3 "$BACKUP/broker-data/broker.db" ".backup '$BACKUP/broker-backup.db'" &&
+  echo "Backup complete: $BACKUP"
+docker compose -f deploy/compose.yaml start
+```
+
+The directory holds every memory and the API key hashes. On Linux and macOS it is created
+readable only by you; on Windows, keep it in a folder that other users cannot open. A
+complete backup prints `Backup complete` and contains `broker-backup.db`; delete a directory
+without that file. Always copy into a new directory: when the target already exists,
+`docker compose cp` puts the new copy inside it and leaves the old files where a restore
+would read them.
+
+Back up the `qdrant-data` volume (Qdrant's storage directory on a native install) at the
+same time. The broker does not rebuild lost Qdrant data. Redis marks each record as already
+indexed, so the background indexer does not queue it again, and there is no bulk reindex
+command. After a loss, keyword search still works, but search by meaning misses the affected
+memories. `/ready` does not detect this: it checks that Qdrant answers, and always reports
+`"index_coverage": "not_checked"`. Storing a memory again with the same ID and content
+indexes that one memory again.
+
+Keep the backup with a few read-only facts recorded at the same time. A restore drill
+compares the restored copy against them:
+
+- For each tenant: the active, archived and forgotten counts. Read them with
+  `redis-cli` (prefix `docker compose -f deploy/compose.yaml exec redis` on Compose):
+
+  ```bash
+  redis-cli SCARD "tenant:$TENANT:vecs"
+  redis-cli --scan --pattern "tenant:$TENANT:vault:*" | wc -l
+  redis-cli --scan --pattern "tenant:$TENANT:memory:forgotten:*" | wc -l
+  ```
+
+  They print the active, archived and forgotten counts, in that order.
+
+  Don't compare `DBSIZE`. Auth-cache and rate-limit keys expire, so the total key
+  count falls after a backup even though nothing was lost.
+- One ID in each state: an active ID, an archived ID (`POST /memory/list` with
+  `{"filters":{"status":"archived"}}`) and a forgotten ID (the `resource` of a
+  `memory.forget` row in `audit_log`). A synthetic record works well as the active
+  ID, for example `restore-drill-2026-12` stored in a test tenant.
+- SHA-256 checksums of the backup files.
+
+### Restore drill (isolated, non-destructive)
+
+The drill shows that a backup restores and is consistent. It never touches the running
+stack: it works on copies in a scratch directory, with its own Redis container and
+broker port.
+
+Run it in a Linux, macOS or WSL shell. Git Bash on Windows rewrites the container path in
+step 2, so the drill Redis would start empty and a good backup would look lost.
+
+> **STOP.** The drill never needs the live Redis, SQLite file or Qdrant, the Compose
+> project, or the `redis-data`, `broker-data` and `qdrant-data` volumes. If a step
+> would read from or write to any of those, stop. Restoring over live data is a
+> separate, destructive operation that this drill does not cover. Restore live data
+> only after the drill passes, and keep the current files as a rollback point.
+
+1. Check the backup checksums, then copy the backup into a scratch directory. Copy the
+   whole Redis data directory: Redis 7 keeps the AOF as several files plus a manifest
+   under `appendonlydir/`, next to `dump.rdb`. Work only on the copy.
+
+   ```bash
+   DRILL=/tmp/heurchain-restore-drill
+   (umask 077 && mkdir "$DRILL") &&
+     cp -r /path/to/backup/redis-data "$DRILL/redis-data" &&
+     cp /path/to/backup/broker-backup.db "$DRILL/broker.db"
+   ```
+
+   If `mkdir` reports that the directory exists, a previous drill was not cleaned up, and
+   nothing is copied. Clean up as in step 6 first.
+
+2. Start a throwaway Redis on the copy. Give it a name and a loopback port that the
+   live stack does not use. Plain `docker run` keeps it outside the Compose project.
+   `--user` keeps the copy owned by you, so cleanup needs no root.
+
+   ```bash
+   docker run -d --name heurchain-restore-drill -p 127.0.0.1:6390:6379 \
+     --user "$(id -u):$(id -g)" -v "$DRILL/redis-data:/data" redis:7.4-alpine \
+     redis-server --appendonly yes --appendfsync everysec
+   drill_redis() { docker exec heurchain-restore-drill redis-cli "$@"; }
+   drill_redis INFO persistence | grep -E '^(loading|aof_enabled|aof_last_write_status):'
+   ```
+
+   Expect `loading:0`, `aof_enabled:1` and `aof_last_write_status:ok`.
+
+   Some backups have `dump.rdb` and no `appendonlydir/`, for example from a native
+   Redis without AOF. Start those with `--appendonly no` and expect `aof_enabled:0`.
+   With `--appendonly yes`, Redis 7 ignores a lone `dump.rdb`, starts empty and writes
+   an empty AOF. The count check in the next step catches that, and a live restore
+   would lose the data the same way.
+
+3. Check each store, then check them against each other.
+   - **Redis:** run the three count commands with `drill_redis` instead of `redis-cli`. Each
+     count must equal the one you recorded.
+   - **SQLite:** expect `ok`, no foreign-key rows, schema version `14` for
+     0.6.9-oss.1 and the tenants you expect:
+
+     ```bash
+     sqlite3 "$DRILL/broker.db" "PRAGMA integrity_check; PRAGMA foreign_key_check;
+       SELECT MAX(version) FROM schema_version; SELECT id, status FROM tenants;"
+     ```
+
+   - **Across them:** every tenant ID with Redis records must have a row in
+     `tenants`. List the IDs in Redis with
+     `drill_redis --scan --pattern 'tenant:*' | cut -d: -f2 | sort -u`. A tenant in Redis
+     with no SQLite row means the two files are from different times. Take a new
+     backup with all writers stopped.
+
+4. Check the recorded IDs. Replace `$ID` with each one in turn.
+   - **Active:** `drill_redis SISMEMBER "tenant:$TENANT:vecs" $ID` returns `1`, and
+     `drill_redis HGET "tenant:$TENANT:vec:$ID" text` returns the text you stored.
+   - **Archived:** `drill_redis EXISTS "tenant:$TENANT:vault:$ID"` returns `1`. The ID must
+     be absent from the active set (`SISMEMBER` returns `0`) and have no
+     `tenant:$TENANT:vec:$ID` hash.
+   - **Forgotten:** `drill_redis GET "tenant:$TENANT:memory:forgotten:$ID"` returns a
+     tombstone that holds only the ID, revision and time. `SISMEMBER` returns `0`,
+     and `EXISTS` returns `0` for `tenant:$TENANT:vec:$ID`, `tenant:$TENANT:vault:$ID`
+     and `tenant:$TENANT:memory:versions:$ID`.
+
+   If an ID was forgotten after the backup was taken, the backup has no tombstone for
+   it, so the record comes back. Forget does not erase backups. Before using that
+   backup for a real restore, forget those IDs again.
+
+5. Optionally, read the records through a broker. Run a second broker against the
+   copies, built as in [Native Linux service](#native-linux-service). Copy
+   `broker.yaml` to `$DRILL/broker.yaml`, then change these settings:
+
+   ```yaml
+   server:
+     bind: "127.0.0.1"
+     port: "18090"            # not the live broker port
+   redis:
+     addr: "127.0.0.1:6390"   # the drill Redis
+   sqlite:
+     path: "/tmp/heurchain-restore-drill/broker.db"   # the copy, not the live file
+   maintenance_mode: true     # no background workers; writes return 503
+   ```
+
+   Start it with `QDRANT_URL` set explicitly to an address with no Qdrant, for example
+   `QDRANT_URL=http://127.0.0.1:9 heurchain-broker -config "$DRILL/broker.yaml"`.
+   If `QDRANT_URL` is unset, the broker uses `http://localhost:6333`, which may be a
+   live Qdrant. Qdrant uses the tenant ID as the collection name, so the drill would
+   share collections with live data. Without Qdrant, `/health` reports ok and `/ready`
+   returns `503`, as expected. The copy keeps the live API keys. With the tenant's key,
+   `POST /memory/get` returns `"status": "active"` or `"archived"` for those IDs and
+   `410` for the forgotten one. `POST /store` returns `503`.
+
+6. Clean up only what the drill created. Stop the drill broker if you started one,
+   then remove its container and scratch directory:
+
+   ```bash
+   docker rm -f heurchain-restore-drill
+   rm -rf "$DRILL"
+   ```
+
+   Don't use `docker compose down -v`, `docker volume prune` or a wildcard `rm`. They
+   reach beyond the drill. Check the backup checksums again to confirm the drill did
+   not change the backup.
+
+### Creation times in a Vault archive
+
+`POST /admin/vault/import` checks every record before it writes any. `created_at` may be an
+RFC 3339 time, an ISO or SQLite time without a zone, or a date such as `2024-01-15`; values
+without a zone are UTC. A value made only of digits is read by its length:
+
+| Digits | Read as | Example |
+|---|---|---|
+| 8 | `YYYYMMDD` date, UTC | `20240115` |
+| 10 | Unix seconds | `1705312800` |
+| 13 | Unix milliseconds | `1705312800123` |
+
+Any other length, a sign, an impossible date such as `20240230`, or a 10- or 13-digit value that
+starts with `0` is refused. The import then answers 400, `reason` names the file, the value and
+the accepted forms, and no record in the archive is written. The date is not compared with the
+current time.
+
+**Archives that imported before and are now refused.** Earlier versions read an integer of any
+length as Unix seconds, so `2024` restored as 1970-01-01. `reason` names the first refused file.
+Extract the archive and correct `created_at` in the frontmatter of that Markdown file:
+
+- If you know the time, write it in RFC 3339, for example `created_at: 2024-01-15T00:00:00Z`.
+  A genuine count of Unix seconds with fewer than 10 digits also has to be written this way:
+  `946684800` is `2000-01-01T00:00:00Z`.
+- If you do not, leave the value empty and mark it unknown:
+
+  ```yaml
+  created_at:
+  created_at_state: unknown
+  ```
+
+Then zip the files again and repeat the import. Keep `manifest.json` in the archive. Import does
+not check its digests, so the digest of an edited file does not need updating. Also check any
+8-digit value: it was read as seconds in 1970 and is now read as a date.
+
+An archive exported by this version needs no correction. A stored integer that import would
+refuse, or read as a different time, is exported in RFC 3339, or as unknown if it does not stand
+for a usable time.
 
 ## Upgrading from the 1.x Node edition
 
@@ -389,6 +595,23 @@ and concurrent operations. Native installs can set `HEURCHAIN_VAULT_SCRATCH_DIR`
 existing writable directory with capacity for those operations. By default native installs
 use the operating system's temporary directory. Linux and macOS unlink the open
 scratch file immediately. On Windows, scratch files are removed when the request ends.
+
+For an active ID, restore compares the exact body text, including whitespace.
+An identical body is a replay: the active record keeps its own tags, metadata, agent,
+namespace and creation time, and differences in them are not reported. A different body
+leaves the current record intact, including when its active membership is missing or
+another writer stored it while the restore was running. Both count toward `skipped`.
+The `conflicted` count includes only differing bodies. The `conflicted_ids` array lists
+the first 100 such IDs in archive order and is empty when there are none. If more were
+skipped, `conflicted_ids_truncated` is true and the count still covers all conflicts.
+
+Restore never replaces or reactivates an ID that is in the archived tier. The same body
+comparison and receipt fields apply: a different body is a conflict, an identical body is
+only skipped, and the archived record keeps its tier, tags, metadata, revision and history
+either way. Nothing is embedded or charged for a record that is already archived when
+restore reaches it. If an ID is in both tiers, the active record decides. To make an
+archived record active again, rehydrate it; to replace its body, store the new text under
+the same ID.
 
 An identical replay of active content with the same record kind restores missing
 membership and queues indexing while preserving the content revision and history.

@@ -54,7 +54,7 @@ func (o *RecallOptions) normalize() error {
 		if err != nil {
 			return fmt.Errorf("as_of must be RFC3339")
 		}
-		o.AsOf = t.UTC().Format(time.RFC3339)
+		o.AsOf = t.UTC().Format(time.RFC3339Nano)
 	}
 	if o.MemoryKind != "" && o.MemoryKind != "factual" && o.MemoryKind != "creative" {
 		return fmt.Errorf("memory_kind must be factual or creative")

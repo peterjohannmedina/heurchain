@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -85,6 +84,104 @@ func TestNormalizeKnownCreatedAtRejectsOutOfRangeYears(t *testing.T) {
 	}
 	if got := displayCreatedAt("253402300800"); got != "253402300800" {
 		t.Fatalf("out-of-range legacy seconds displayed as %q", got)
+	}
+}
+
+// The digit count selects the form of an integer date; every other integer is
+// refused, not guessed.
+func TestNormalizeKnownCreatedAtIntegerContract(t *testing.T) {
+	for _, tc := range importIntegerVectors {
+		got, ok := normalizeKnownCreatedAt(tc.in)
+		if got != tc.want || ok != (tc.want != "") {
+			t.Errorf("normalizeKnownCreatedAt(%q) = %q, %v; want %q", tc.in, got, ok, tc.want)
+		}
+	}
+	// Reading stored data is unchanged: only the import normalizer is strict.
+	for raw, want := range map[string]int64{"999999999": 999999999, "2024": 2024, "20240115": 20240115, "-1": -1} {
+		if got, ok := parseCreatedAt(raw); !ok || got.Unix() != want {
+			t.Errorf("parseCreatedAt(%q) = %v, %v", raw, got, ok)
+		}
+	}
+}
+
+// Every vector through the import endpoint. One refused date fails preflight
+// with the value and the accepted forms named, and the valid record beside it
+// is not written either.
+func TestVaultImportIntegerCreatedAtContract(t *testing.T) {
+	ctx := context.Background()
+	f := newRecallFixture(t)
+	for i, tc := range importIntegerVectors {
+		for _, state := range []string{"", "known"} {
+			good, id := fmt.Sprintf("good-%d%s", i, state), fmt.Sprintf("tested-%d%s", i, state)
+			status, resp := importArchiveRaw(t, f.s, "t1", map[string]string{
+				"good.md":   unknownTestDoc(vaultMarkdownDoc{ID: good, CreatedAt: "2024-01-01", Text: "body"}),
+				"tested.md": unknownTestDoc(vaultMarkdownDoc{ID: id, CreatedAt: tc.in, CreatedAtState: state, Text: "body"}),
+			})
+			if tc.want != "" {
+				fields := f.s.rdb.HGetAll(ctx, vecKey("t1", id)).Val()
+				if status != http.StatusOK || resp["stored"] != float64(2) || fields["created_at"] != tc.want || fields["created_at_state"] != "" {
+					t.Errorf("created_at=%q state=%q: status=%d response=%v fields=%v; want %q", tc.in, state, status, resp, fields, tc.want)
+				}
+				continue
+			}
+			reason, _ := resp["reason"].(string)
+			if status != http.StatusBadRequest || resp["stored"] != float64(0) || resp["failed"] != float64(1) {
+				t.Errorf("created_at=%q state=%q: status=%d response=%v", tc.in, state, status, resp)
+			}
+			for _, part := range []string{
+				"tested.md", strconv.Quote(strings.TrimSpace(tc.in)), "8-digit YYYYMMDD",
+				"10-digit Unix seconds", "13-digit Unix milliseconds", "created_at_state: unknown",
+			} {
+				if !strings.Contains(reason, part) {
+					t.Errorf("created_at=%q state=%q: reason %q does not name %q", tc.in, state, reason, part)
+				}
+			}
+			if n := f.s.rdb.Exists(ctx, vecKey("t1", good), vecKey("t1", id)).Val(); n != 0 {
+				t.Errorf("created_at=%q state=%q: %d records were stored", tc.in, state, n)
+			}
+		}
+	}
+}
+
+// An archive this broker writes always restores: a stored integer keeps the
+// instant it stands for, from either tier, through export and import.
+func TestVaultRoundTripKeepsStoredIntegerCreatedAt(t *testing.T) {
+	ctx := context.Background()
+	src, dst := newRecallFixture(t), newRecallFixture(t)
+	for i, tc := range exportIntegerVectors {
+		id := fmt.Sprintf("legacy-%d", i)
+		key := memoryVaultKey("t1", id)
+		if i%2 == 0 {
+			key = vecKey("t1", id)
+			src.s.rdb.SAdd(ctx, vecSetKey("t1"), id)
+		}
+		if err := src.s.rdb.HSet(ctx, key, "text", "legacy body", "metadata", "{}", "embedding", "[1,0]", "created_at", tc.stored).Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	archive := exportVault(t, src.s, "t1")
+	all := ""
+	for _, md := range archive {
+		all += md
+	}
+	for i, tc := range exportIntegerVectors {
+		want := fmt.Sprintf("id: legacy-%d\ntenant: t1\nagent_id: unspecified\ncreated_at: %s\n", i, tc.archived)
+		if tc.archived == "" {
+			want += "created_at_state: unknown\n"
+		}
+		if !strings.Contains(all, want) {
+			t.Errorf("stored %q: archive does not contain %q", tc.stored, want)
+		}
+	}
+	status, resp := importArchiveRaw(t, dst.s, "t1", archive)
+	if status != http.StatusOK || resp["stored"] != float64(len(exportIntegerVectors)) {
+		t.Fatalf("own archive refused: status=%d response=%v", status, resp)
+	}
+	for i, tc := range exportIntegerVectors {
+		fields := dst.s.rdb.HGetAll(ctx, vecKey("t1", fmt.Sprintf("legacy-%d", i))).Val()
+		if fields["created_at"] != tc.restored || (fields["created_at_state"] == "unknown") != (tc.restored == "") {
+			t.Errorf("stored %q restored as %q state %q; want %q", tc.stored, fields["created_at"], fields["created_at_state"], tc.restored)
+		}
 	}
 }
 
@@ -248,12 +345,11 @@ func TestLegacyRecordUpdateDoesNotInventCreatedAt(t *testing.T) {
 	}
 }
 
-// A tenant holding both dated and undated active records must not have the
-// relative cut decided for it. With 3 dated and 7 undated records and a 0.3
-// fraction, exempting the undated records would vault all 3 dated ones. Until
-// undated demotion is decided, the ranked sweep skips the tenant instead, as
-// it does for any record without a readable creation time.
-func TestRankCutSkipsTenantWithUndatedRecords(t *testing.T) {
+// Undated records are exempt from the relative cut, and must not deepen it for
+// the dated ones. With 3 dated and 7 undated records and a 0.3 fraction, a cut
+// sized over all 10 would vault every dated record. Sized over the 3 dated
+// ones, it selects nothing.
+func TestRankCutUndatedRecordsDoNotDeepenTheCut(t *testing.T) {
 	ctx := context.Background()
 	rdb := newTestRedis(t)
 	const tenant = "t1"
@@ -289,11 +385,11 @@ func TestRankCutSkipsTenantWithUndatedRecords(t *testing.T) {
 	incomplete := consolidationMetrics.rankIncomplete.Load()
 	promotions := consolidationMetrics.promotions.Load()
 	n, err := consolidateTenantRanked(ctx, rdb, tenant)
-	if n != 0 || !errors.Is(err, errRankSweepSkipped) {
-		t.Fatalf("moved=%d error=%v; want the sweep skipped with nothing moved", n, err)
+	if n != 0 || err != nil {
+		t.Fatalf("moved=%d error=%v; want a completed sweep with nothing moved", n, err)
 	}
-	if got := consolidationMetrics.rankIncomplete.Load() - incomplete; got != 1 {
-		t.Errorf("rank_incomplete rose by %d, want 1", got)
+	if got := consolidationMetrics.rankIncomplete.Load() - incomplete; got != 0 {
+		t.Errorf("rank_incomplete rose by %d, want 0", got)
 	}
 	if got := consolidationMetrics.promotions.Load() - promotions; got != 0 {
 		t.Errorf("promotions rose by %d, want 0", got)
