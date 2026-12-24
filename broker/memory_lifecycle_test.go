@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func lifecycleCall(t *testing.T, f *recallFixture, handler http.HandlerFunc, body interface{}) *httptest.ResponseRecorder {
@@ -336,6 +337,94 @@ func TestQdrantDeleteMissingCollectionAndRoute(t *testing.T) {
 		if (err == nil) == exists {
 			t.Fatal("delete 404 not checked against collection existence", exists, err)
 		}
+	}
+}
+
+func TestMemoryListExactNumericMetadata(t *testing.T) {
+	f := newRecallFixture(t)
+	for id, serial := range map[string]int64{"first": 9007199254740992, "second": 9007199254740993} {
+		w := f.call(t, "/store", map[string]interface{}{
+			"id": id, "embedding": []float32{1, 0}, "metadata": map[string]int64{"serial": serial},
+		})
+		if w.Code != http.StatusOK {
+			t.Fatal(w.Body.String())
+		}
+	}
+	for _, value := range []json.Number{"9007199254740993", "9007199254740993.0", "9.007199254740993e15"} {
+		w := lifecycleCall(t, f, f.s.handleMemoryList, map[string]interface{}{
+			"filters": map[string]interface{}{"metadata": map[string]json.Number{"serial": value}},
+		})
+		if w.Code != http.StatusOK {
+			t.Fatal(w.Body.String())
+		}
+		items := lifecycleJSON(t, w)["memories"].([]interface{})
+		if len(items) != 1 || items[0].(map[string]interface{})["id"] != "second" {
+			t.Errorf("filter %s returned %d records, want only second", value, len(items))
+		}
+	}
+}
+
+func TestMemoryListRejectsExtremeNumericMetadata(t *testing.T) {
+	f := newRecallFixture(t)
+	f.store(t, "only", "evidence", "codex", nil, 1)
+	for name, value := range map[string]json.Number{
+		"tiny exponent":     "1e-1000000",
+		"negative tiny":     "-1e-1000000",
+		"underflow":         "1e-400",
+		"overflow":          "1e400",
+		"exponent overflow": "1e-99999999999999999999",
+		"long integer":      json.Number(strings.Repeat("9", 1025)),
+		"long fraction":     json.Number("0." + strings.Repeat("1", 60000)),
+	} {
+		w := lifecycleCall(t, f, f.s.handleMemoryList, map[string]interface{}{
+			"filters": map[string]interface{}{"metadata": map[string]json.Number{"serial": value}},
+		})
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("%s: status %d, want 400", name, w.Code)
+		}
+	}
+}
+
+func TestMetadataNumberComparison(t *testing.T) {
+	filterFor := func(value json.Number) *memoryFilters {
+		f := &memoryFilters{Metadata: map[string]interface{}{"n": value}}
+		// Handlers may validate the same filters twice.
+		for i := 0; i < 2; i++ {
+			if err := f.validate(); err != nil {
+				t.Fatalf("filter %s: %v", value, err)
+			}
+		}
+		return f
+	}
+	for _, tc := range []struct {
+		stored, filter string
+		want           bool
+	}{
+		{"10", "10.0", true}, {"1e1", "10", true}, {"1E+01", "10", true}, {"100e-1", "10", true},
+		{"0.10", "0.1", true}, {"0.001", "1e-3", true}, {"-1.50", "-15e-1", true},
+		{"-0", "0", true}, {"0.0", "-0e5", true}, {"0e99999999999999999999", "0", true},
+		{"10", "1", false}, {"10", "-10", false}, {"0.1", "0.10000000000000001", false},
+		{"9007199254740992", "9007199254740993", false}, {"5e-324", "5e-324", true},
+		{"1e-1000000", "0", false}, {"1e99999999999999999999", "1", false},
+		{`"10"`, "10", false}, {"true", "1", false}, {"null", "0", false}, {"[10]", "10", false},
+	} {
+		record := memoryRecord{Metadata: json.RawMessage(`{"n":` + tc.stored + `}`)}
+		if got := filterFor(json.Number(tc.filter)).matches(record); got != tc.want {
+			t.Errorf("stored %s, filter %s: %v, want %v", tc.stored, tc.filter, got, tc.want)
+		}
+	}
+
+	// Stored values are caller-supplied too. Expanding this exponent took about
+	// 25 ms per record; the limit is generous so a slow machine does not fail.
+	extreme, filter := memoryRecord{Metadata: json.RawMessage(`{"n":1e-1000000}`)}, filterFor("1.25")
+	start := time.Now()
+	for i := 0; i < 2000; i++ {
+		if filter.matches(extreme) {
+			t.Fatal("1e-1000000 matched 1.25")
+		}
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("2000 comparisons with a stored extreme exponent took %s", elapsed)
 	}
 }
 
