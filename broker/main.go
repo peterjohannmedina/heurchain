@@ -280,6 +280,7 @@ func brokerRoutes(srv *Server) *http.ServeMux {
 	// patterns and left unfenced so an operator can inspect and drain while
 	// maintenance mode is up.
 	mux.HandleFunc("/admin/index/outbox", srv.logRequest(srv.handleAdminIndexOutbox))
+	mux.HandleFunc("/admin/index/presence", srv.logRequest(srv.handleAdminIndexPresence))
 	mux.HandleFunc("/admin/index/drain", srv.logRequest(srv.handleAdminIndexDrain))
 	mux.HandleFunc("/memory/manifest", srv.logRequest(srv.tenantStatusGuard(srv.handleMemoryManifest)))
 	for path, handler := range map[string]http.HandlerFunc{
