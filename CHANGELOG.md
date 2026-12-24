@@ -60,6 +60,11 @@ initial self-hosted broker is `v0.6.1`. npm packages use `npm-v*` tags.
 
 ## Unreleased
 
+- Vault restore no longer replaces or reactivates a memory that is in the archived tier.
+  Before, an older backup overwrote the newer archived body and was reported as an
+  ordinary import. The archived record is now left unchanged and counted in `skipped`; a
+  different body also counts in `conflicted` and is listed in `conflicted_ids`. An
+  ordinary `/store` to an archived ID still reactivates it.
 - Archiving never copies a forgotten memory into the vault. Keys loaded into a running Redis from
   an older dump, or an older broker, can put a record back beside its tombstone; the background
   sweeps, the vault flush and `POST /promote` moved it to the archived tier. They now leave it

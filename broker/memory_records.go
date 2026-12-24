@@ -89,7 +89,7 @@ func storeMemoryFields(ctx context.Context, rdb *redis.Client, tenant string, sv
 	if sv.ExpectedRevision != nil {
 		expected = *sv.ExpectedRevision
 	}
-	args := []interface{}{sv.ID, expected, memoryRevisionRetention, sv.ChangeReason, time.Now().UnixMilli(), semanticMember(tenant, sv.ID), sv.protectActive}
+	args := []interface{}{sv.ID, expected, memoryRevisionRetention, sv.ChangeReason, time.Now().UnixMilli(), semanticMember(tenant, sv.ID), sv.protectExisting}
 	for k, v := range fields {
 		args = append(args, k, v)
 	}
@@ -116,9 +116,12 @@ if active and previous.index_revision == incoming.index_revision then
   completeOperation('completed_index_revision', incoming.index_revision)
   return {revision, 1}
 end
--- A writer may have won the ID while the restore was embedding.
-if active and ARGV[7] == '1' then
-  local outcome = checkImport(KEYS[1], KEYS[3], ARGV[1], incoming.text)
+-- A writer or an archive sweep may have won the ID while the restore was
+-- embedding. A restore never replaces or moves an archived record.
+if #old > 0 and ARGV[7] == '1' then
+  -- This restore's own write, swept before its reply was resent, is stored.
+  if not active and previous.index_revision == incoming.index_revision then return {revision, 1} end
+  local outcome = checkImport(KEYS[1], KEYS[2], KEYS[3], ARGV[1], incoming.text)
   if outcome ~= 0 then return {-4, outcome} end
 end
 if tonumber(ARGV[2]) >= 0 and tonumber(ARGV[2]) ~= revision then return {-1, revision} end
@@ -200,7 +203,10 @@ end
 incoming.revision = tostring(revision + 1)
 local data = {}
 for k, v in pairs(incoming) do table.insert(data, k); table.insert(data, v) end
-redis.call('DEL', KEYS[1], KEYS[2])
+redis.call('DEL', KEYS[1])
+-- A restore gets here with an archived copy only when both tiers hold the ID
+-- and the active rules applied; that copy is not the restore's to remove.
+if ARGV[7] ~= '1' then redis.call('DEL', KEYS[2]) end
 redis.call('HSET', KEYS[1], unpack(data))
 completeOperation('completed_index_revision', incoming.index_revision)
 return {revision + 1, 1}`

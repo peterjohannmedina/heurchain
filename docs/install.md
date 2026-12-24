@@ -438,6 +438,14 @@ The `conflicted` count includes only differing bodies. The `conflicted_ids` arra
 the first 100 such IDs in archive order and is empty when there are none. If more were
 skipped, `conflicted_ids_truncated` is true and the count still covers all conflicts.
 
+Restore never replaces or reactivates an ID that is in the archived tier. The same body
+comparison and receipt fields apply: a different body is a conflict, an identical body is
+only skipped, and the archived record keeps its tier, tags, metadata, revision and history
+either way. Nothing is embedded or charged for a record that is already archived when
+restore reaches it. If an ID is in both tiers, the active record decides. To make an
+archived record active again, rehydrate it; to replace its body, store the new text under
+the same ID.
+
 An identical replay of active content with the same record kind restores missing
 membership and queues indexing while preserving the content revision and history.
 Older records with no kind are ordinary records. A checkpoint restored over an

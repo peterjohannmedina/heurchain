@@ -1335,11 +1335,18 @@ func (s *Server) handleVaultImport(w http.ResponseWriter, r *http.Request) {
 // Compare the same body as vaultRecordText, including the legacy metadata
 // fallback. Use one check before embedding and again inside the atomic write.
 // 0 continues the restore (including membership repair), 1 skips a replay,
-// and 2 skips a conflicting body even if set membership was lost.
+// and 2 skips a conflicting body even if set membership was lost. An archived
+// record is consulted only when no active one exists: it is never restored
+// over, so the same body is 3 (skip, with no index to repair) and any other
+// body is 2.
 const vaultImportCheckLua = `
-local function checkImport(key, members, id, body)
+local function checkImport(active, archived, members, id, body)
   local member = redis.call('SISMEMBER', members, id)
-  if redis.call('EXISTS', key) == 0 then return member end
+  local key = active
+  if redis.call('EXISTS', active) == 0 then
+    if redis.call('EXISTS', archived) == 0 then return member end
+    key, member = archived, 3
+  end
   local text = redis.call('HGET', key, 'text') or ''
   if text == '' then
     local ok, meta = pcall(cjson.decode, redis.call('HGET', key, 'metadata') or '{}')
@@ -1352,18 +1359,18 @@ end
 
 var checkVaultImport = redis.NewScript(vaultImportCheckLua + `
 if redis.call('EXISTS', KEYS[3]) == 1 then return -1 end
-return checkImport(KEYS[1], KEYS[2], ARGV[1], ARGV[2])`)
+return checkImport(KEYS[1], KEYS[4], KEYS[2], ARGV[1], ARGV[2])`)
 
 type vaultImportSkip struct{ conflict bool }
 
-func (*vaultImportSkip) Error() string { return "vault import skipped active record" }
+func (*vaultImportSkip) Error() string { return "vault import skipped existing record" }
 
 const maxVaultConflictIDs = 100
 
 // Resolve a lost reply only when the exact submitted revision has a
 // completion marker and is still visible in a consistent tier.
 func (s *Server) restoreVaultRecord(ctx context.Context, tenantID string, sv storedVector) (error, error) {
-	sv.protectActive = true
+	sv.protectExisting = true
 	storeErr, indexErr := s.storeWithIndexes(ctx, tenantID, sv)
 	if storeErr == nil {
 		return nil, indexErr
@@ -1522,16 +1529,22 @@ func inspectVaultManifest(zr *zip.Reader) (allowLegacyEmptyTime, validEmpty bool
 	return allowLegacyEmptyTime, validEmpty
 }
 
-// vaultImportNeedsEmbedding reports whether a record that is already active
-// with a stored hash will be skipped/reindexed rather than re-embedded. A
-// dangling membership does not count as active.
+// vaultImportNeedsEmbedding reports whether a restore of id may embed. A record
+// that is already active with a stored hash is skipped/reindexed instead, and
+// one that is only archived is always skipped. A dangling membership does not
+// count as active.
 func (s *Server) vaultImportNeedsEmbedding(ctx context.Context, tenantID, id string) bool {
-	member, err := s.rdb.SIsMember(ctx, vecSetKey(tenantID), id).Result()
-	if err != nil || !member {
+	pipe := s.rdb.TxPipeline()
+	member := pipe.SIsMember(ctx, vecSetKey(tenantID), id)
+	active := pipe.Exists(ctx, vecKey(tenantID, id))
+	archived := pipe.Exists(ctx, memoryVaultKey(tenantID, id))
+	if _, err := pipe.Exec(ctx); err != nil {
 		return true
 	}
-	n, err := s.rdb.HLen(ctx, vecKey(tenantID, id)).Result()
-	return err != nil || n == 0
+	if active.Val() == 0 {
+		return archived.Val() == 0
+	}
+	return !member.Val()
 }
 
 func (s *Server) importVault(w http.ResponseWriter, r *http.Request, store func(context.Context, string, storedVector) (error, error)) {
@@ -1676,7 +1689,7 @@ func (s *Server) importVault(w http.ResponseWriter, r *http.Request, store func(
 			len(rec.Text) > maxEmbedTextBytes && s.vaultImportNeedsEmbedding(ctx, tenantID, rec.ID) {
 			// The write pass would reject this during embedding, after earlier
 			// records had already been stored. Catch it in the zero-write pass.
-			// An already-active record is skipped/reindexed without embedding.
+			// An already-active or archived record is skipped without embedding.
 			invalid++
 			if firstErr == "" {
 				firstErr = "entry " + f.Name + ": embedding input exceeds " + strconv.Itoa(maxEmbedTextBytes) + " bytes"
@@ -1738,7 +1751,7 @@ func (s *Server) importVault(w http.ResponseWriter, r *http.Request, store func(
 	var imported, stored, indexed, indexFailed, skipped, repaired, failed, unconfirmed int
 	conflicted := 0
 	conflictIDs := []string{}
-	skipActive := func(id string, conflict bool) {
+	skipExisting := func(id string, conflict bool) {
 		skipped++
 		if !conflict {
 			return
@@ -1776,7 +1789,7 @@ func (s *Server) importVault(w http.ResponseWriter, r *http.Request, store func(
 		}
 
 		outcome, err := checkVaultImport.Run(ctx, s.rdb, []string{
-			vecKey(tenantID, rec.ID), vecSetKey(tenantID), memoryTombstoneKey(tenantID, rec.ID),
+			vecKey(tenantID, rec.ID), vecSetKey(tenantID), memoryTombstoneKey(tenantID, rec.ID), memoryVaultKey(tenantID, rec.ID),
 		}, rec.ID, rec.Text).Int()
 		if err != nil {
 			log.Printf("vault import duplicate check failed tenant=%s id=%s: %v", tenantID, rec.ID, err)
@@ -1787,8 +1800,8 @@ func (s *Server) importVault(w http.ResponseWriter, r *http.Request, store func(
 			failed++
 			continue
 		}
-		if outcome == 2 {
-			skipActive(rec.ID, true)
+		if outcome == 2 || outcome == 3 {
+			skipExisting(rec.ID, outcome == 2)
 			continue
 		}
 		if outcome == 1 {
@@ -1912,7 +1925,7 @@ func (s *Server) importVault(w http.ResponseWriter, r *http.Request, store func(
 		if storeErr != nil {
 			var skip *vaultImportSkip
 			if errors.As(storeErr, &skip) {
-				skipActive(rec.ID, skip.conflict)
+				skipExisting(rec.ID, skip.conflict)
 				continue
 			}
 			log.Printf("vault import storeVec error tenant=%s id=%s: %v", tenantID, rec.ID, storeErr)
