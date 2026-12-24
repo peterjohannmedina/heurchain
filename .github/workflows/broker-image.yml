@@ -5,6 +5,9 @@
 # Tags: src-<hash of broker/ and the Dockerfile> (deploy/image-tag.mjs; the npm
 # package pins this one), sha-<commit> and master. Pull requests build both
 # architectures without pushing.
+#
+# Nothing is published unless the Go checks and the self-host smoke test pass on
+# the same commit. Pull requests run those two as their own workflows.
 name: broker image
 
 on:
@@ -32,7 +35,25 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  go:
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/broker-go.yml
+
+  smoke:
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/selfhost-smoke.yml
+
   image:
+    needs: [go, smoke]
+    # On a pull request both gates are skipped and this job only builds. On any
+    # other event a failed, cancelled or skipped gate stops the job.
+    if: >-
+      !cancelled() && (github.event_name == 'pull_request' ||
+      (needs.go.result == 'success' && needs.smoke.result == 'success'))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
