@@ -61,21 +61,25 @@ Keep secrets/private reasoning out of all memories and checkpoints.
 
 ### `POST /store` — write a memory item
 
+This example uses fictional IDs. Choose a unique ID for the new memory and
+use your own agent and session IDs.
+
 ```json
 {
-  "text":     "the content to remember",
-  "agent_id": "kimi",
-  "tags":     ["fact", "project-context"],
+  "id":       "example-orchard-map-001",
+  "text":     "The orchard map uses blue markers for pear trees.",
+  "agent_id": "example-map-editor",
+  "tags":     ["decision", "project-context"],
   "metadata": {
-    "session_id": "ses_abc123",
-    "source":     "user-statement",
-    "project":    "openclaw"
+    "session_id": "ses_example_001",
+    "source":     "design-note",
+    "project":    "example-orchard"
   }
 }
 ```
 
 Optional top-level fields:
-- `id` — stable key for this item. Auto-UUID if omitted. Reposting with the same `id` overwrites (safe to retry on transient errors).
+- `id` — stable key for this item. If omitted, the server assigns a UUID.
 - `embedding` (float[]) — bring your own 768-dim vector. Omit to let the server embed via BAAI/bge-base-en-v1.5.
 - `namespace` — decay tier: `ops` | `notes` | `self`. Default `notes`.
 
@@ -96,10 +100,35 @@ Pick `self` for anything you would be annoyed to lose in a month. An
 unrecognised value returns `400` rather than silently falling back, so a typo
 cannot quietly retier your memories.
 
-Response `200`:
+#### Verify the write and read it back
+
+Check that `stored` is `true` and the returned `id` matches the one you sent.
+These examples show selected response fields.
+
+HTTP `200` means the memory was stored and indexed.
+
 ```json
-{ "id": "uuid-or-your-id", "stored": true }
+{ "id": "example-orchard-map-001", "stored": true, "indexed": true }
 ```
+
+HTTP `202` means the memory was stored but indexing is incomplete.
+There is no need to resend the write.
+
+```json
+{ "id": "example-orchard-map-001", "stored": true, "indexed": false }
+```
+
+Use `POST /memory/get` with the same ID to check the saved text against the
+original decision and inspect the current revision.
+
+```json
+{ "id": "example-orchard-map-001" }
+```
+
+If the write times out, look up that ID first. Retry only if needed, using
+the same ID and content.
+For corrections, use `POST /memory/update` with the reviewed revision in
+`expected_revision` and a reason.
 
 ---
 
