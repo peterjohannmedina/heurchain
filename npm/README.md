@@ -89,6 +89,13 @@ npx heurchain tenant --name "My team" --email me@example.com   # tenant ID and A
 
 Every command takes the server directory as an optional first argument (default
 `./heurchain-server`). `init --port 18080` publishes the broker on another host port.
+Every install uses the Compose project `heurchain` unless you name another one, so to run a
+second stack on the same machine, give it its own project and port when you create it:
+`init ./second --project heurchain-second --port 18080`. Later commands take the directory, not
+`--project`: `up ./second` and `down ./second` act on that stack only, whatever
+`HEURCHAIN_PROJECT` is in your shell, and `status ./second` reports its URL and project. An
+option a command does not know stops it before it does anything. `init` does not change the project of an existing install, because the
+stack would start on new, empty volumes.
 
 `up` pulls the prebuilt broker image (linux/amd64 and arm64) built from exactly the source in
 this package, and compiles it only if the image cannot be pulled (`up --build` always
