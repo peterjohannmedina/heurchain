@@ -6,7 +6,8 @@
 # workflow npm-publish.yml, environment npm.
 #
 # Release flow: bump "version" in npm/package.json on master, then publish a
-# GitHub release whose tag is npm-v<version> (e.g. npm-v2.0.1).
+# GitHub release whose tag is npm-v<version> (e.g. npm-v2.0.1). That is the only
+# way to publish: a manual run packs and verifies any ref but never publishes.
 #
 # The package carries the broker source and the setup tools, so the Go checks, the
 # setup tests and the packed-install smoke test must pass on the same commit first.
@@ -15,12 +16,7 @@ name: npm publish
 on:
   release:
     types: [published]
-  workflow_dispatch:
-    inputs:
-      dry_run:
-        description: "Pack and verify only; do not publish"
-        type: boolean
-        default: true
+  workflow_dispatch: # pack and verify only
 
 permissions:
   contents: read
@@ -48,15 +44,14 @@ jobs:
       contents: read
     uses: ./.github/workflows/npm-bundle-smoke.yml
 
-  # Skipped automatically unless every gate succeeded.
-  publish:
+  # Has no environment and no publishing rights, so it also runs for a manual
+  # check from any branch. Skipped automatically unless every gate succeeded.
+  verify:
     needs: [go, setup, bundle]
     if: github.event_name == 'workflow_dispatch' || startsWith(github.event.release.tag_name, 'npm-v')
     runs-on: ubuntu-latest
-    environment: npm
     permissions:
       contents: read
-      id-token: write # required for trusted publishing and provenance
     defaults:
       run:
         working-directory: npm
@@ -70,14 +65,11 @@ jobs:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
 
-      - name: Use npm 11.5.1 or newer (trusted publishing)
-        run: npm install -g npm@^11.5.1 && npm --version
-
       - name: Check version and tag
         env:
           EVENT: ${{ github.event_name }}
           TAG: ${{ github.event.release.tag_name }}
-          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' }}
         run: |
           version=$(node -p "require('./package.json').version")
           echo "package version: $version"
@@ -109,6 +101,32 @@ jobs:
             echo "::warning::ghcr.io/peterjohannmedina/heurchain-broker:$TAG is not publicly pullable; users of this release will build the broker from source. Run the broker image workflow first."
           fi
 
+  # The only job with publishing rights. Limit the npm environment to npm-v* tags
+  # in the repository settings as well: a manual run uses the workflow file of the
+  # branch it is started from, so this file alone cannot stop an edited copy.
+  publish:
+    needs: verify
+    if: github.event_name == 'release' && startsWith(github.event.release.tag_name, 'npm-v')
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write # required for trusted publishing and provenance
+    defaults:
+      run:
+        working-directory: npm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Use npm 11.5.1 or newer (trusted publishing)
+        run: npm install -g npm@^11.5.1 && npm --version
+
       - name: Publish
-        if: github.event_name == 'release' || inputs.dry_run == false
         run: npm publish --access public
