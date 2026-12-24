@@ -409,7 +409,7 @@ func TestScanActivationsRejectsUnknownTimeRecord(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	_, scanned, err := scanActivations(ctx, rdb, "t1", 10)
+	_, scanned, _, err := scanActivations(ctx, rdb, "t1", 10)
 	if err == nil || !strings.Contains(err.Error(), "active record unknown has missing or unreadable fields") {
 		t.Fatalf("scan error = %v, want the unknown-age record rejected", err)
 	}

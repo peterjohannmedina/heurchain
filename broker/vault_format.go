@@ -49,6 +49,9 @@ import (
 //
 // plus, in version 2, one manifest.json listing every record in the archive.
 //
+// An all-digit created_at is read by its length: YYYYMMDD (8), Unix seconds (10)
+// or Unix milliseconds (13). Import refuses any other integer.
+//
 // Version 2 only adds to version 1. A version-1 reader skips frontmatter keys
 // it does not know and ignores non-Markdown entries, so a known-time archive
 // written here still imports into an older broker; a version-1 archive imports
