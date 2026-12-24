@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -441,8 +442,13 @@ func writeVaultEntry(zw *zip.Writer, tenantID, id, name, status string, data map
 		prettyMeta = []byte("{}")
 	}
 
+	createdAt := exportedCreatedAt(data["created_at"])
+	if createdAt == "" && data["created_at"] != "" {
+		log.Printf("vault export tenant=%s id=%s: stored created_at %.40q is not a usable time; exported as unknown",
+			tenantID, id, data["created_at"])
+	}
 	createdAtState := data["created_at_state"]
-	if createdAtState == "" && data["created_at"] == "" {
+	if createdAtState == "" && createdAt == "" {
 		// Legacy records written before created_at existed have no stored
 		// time. Export them explicitly unknown so the same broker can restore
 		// its own backup instead of rejecting an ambiguous empty timestamp.
@@ -452,7 +458,7 @@ func writeVaultEntry(zw *zip.Writer, tenantID, id, name, status string, data map
 		ID:             id,
 		Tenant:         tenantID,
 		AgentID:        agentID,
-		CreatedAt:      data["created_at"],
+		CreatedAt:      createdAt,
 		CreatedAtState: createdAtState,
 		UpdatedAt:      data["updated_at"],
 		Namespace:      data["namespace"],
@@ -512,23 +518,22 @@ func writeVaultEntry(zw *zip.Writer, tenantID, id, name, status string, data map
 // and so exported an empty Markdown body for the entire natively-stored corpus.
 // Both readers now resolve through this function so they cannot drift again.
 //
-// When the body is found, the "text" key is deleted from metaMap in *both*
-// branches — under the top-level convention so the metadata block cannot print
-// a stale second copy of the body, and under metadata.text so it is not printed
-// inside the block it was lifted out of. metaMap is left untouched only when
-// neither location holds text (the record has no body), which is also when the
-// empty string is returned. metaMap may be nil: delete on a nil map is a no-op,
-// so the caller can pass one without a guard.
+// Only a string in metadata.text can be a legacy body or a stale copy.
+// Preserve other values as caller metadata even when the record has text.
 func vaultRecordText(data map[string]string, metaMap map[string]interface{}) string {
+	legacy := takeVaultMetadataText(metaMap)
 	if t := data["text"]; t != "" {
-		delete(metaMap, "text")
 		return t
 	}
-	if t, ok := metaMap["text"].(string); ok {
+	return legacy
+}
+
+func takeVaultMetadataText(metaMap map[string]interface{}) string {
+	t, ok := metaMap["text"].(string)
+	if ok {
 		delete(metaMap, "text")
-		return t
 	}
-	return ""
+	return t
 }
 
 // ---------------------------------------------------------------------------
@@ -1096,6 +1101,73 @@ func writeJSONStatus(w http.ResponseWriter, status int, payload interface{}) {
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
+var integerCreatedAt = regexp.MustCompile(`^[+-]?[0-9]+$`)
+
+const importedIntegerForms = "an integer must be an 8-digit YYYYMMDD date, 10-digit Unix seconds or " +
+	"13-digit Unix milliseconds; use RFC 3339 for other dates, or an empty created_at with created_at_state: unknown"
+
+// parseImportedIntegerCreatedAt reads a digit-only created_at from an archive.
+// The digit count selects the form: 8 is a YYYYMMDD date in UTC, 10 is Unix
+// seconds and 13 is Unix milliseconds. Everything else is refused, because
+// parseCreatedAt reads any integer as seconds and would turn a year ("2024")
+// into a known date in 1970. integer reports whether raw is an integer at all;
+// err is set only when it is one that must be refused.
+//
+// An epoch value may not start with zero. No broker writes one that way, and a
+// padded number would name a date in 1970. That bounds both epoch forms to
+// 2001-09-09 through 2286-11-20. There is deliberately no bound relative to
+// the current time: whether an archive restores must not depend on the day or
+// the clock of the host restoring it.
+func parseImportedIntegerCreatedAt(raw string) (t time.Time, integer bool, err error) {
+	raw = strings.TrimSpace(raw)
+	if !integerCreatedAt.MatchString(raw) {
+		return time.Time{}, false, nil
+	}
+	signed := raw[0] == '+' || raw[0] == '-'
+	switch {
+	case !signed && len(raw) == 8:
+		if t, perr := time.Parse("20060102", raw); perr == nil && t.Year() >= 1 {
+			return t, true, nil
+		}
+		return time.Time{}, true, fmt.Errorf("created_at %q is not a calendar date: %s", raw, importedIntegerForms)
+	case !signed && raw[0] != '0' && (len(raw) == 10 || len(raw) == 13):
+		n, perr := strconv.ParseInt(raw, 10, 64)
+		if perr != nil {
+			return time.Time{}, true, perr
+		}
+		if len(raw) == 13 {
+			return time.UnixMilli(n).UTC(), true, nil
+		}
+		return time.Unix(n, 0).UTC(), true, nil
+	}
+	return time.Time{}, true, fmt.Errorf("ambiguous created_at %.40q: %s", raw, importedIntegerForms)
+}
+
+// exportedCreatedAt returns the created_at an archive carries for a stored
+// value. Stored integers are Unix seconds at any length, but import accepts
+// only the forms above, so an integer that import would refuse or read as a
+// different time is written as the RFC 3339 instant it already stands for. One
+// that stands for no representable instant is exported as unknown unless import
+// can read it. Every other value, ten-digit seconds included, is unchanged.
+func exportedCreatedAt(raw string) string {
+	imported, integer, err := parseImportedIntegerCreatedAt(raw)
+	if !integer {
+		return raw
+	}
+	if stored, ok := parseCreatedAt(raw); ok {
+		if formatted, ok := formatCreatedAtInstant(stored); ok {
+			if err == nil && imported.Equal(stored) {
+				return raw
+			}
+			return formatted
+		}
+	}
+	if err != nil {
+		return ""
+	}
+	return raw
+}
+
 // normalizeKnownCreatedAt accepts the timestamp shapes the archive has carried
 // without ever falling back to import time. It returns false when the value is
 // not a real timestamp; the import preflight rejects such a record instead of
@@ -1108,6 +1180,11 @@ func normalizeKnownCreatedAt(raw string) (string, bool) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return "", false
+	}
+	if t, integer, err := parseImportedIntegerCreatedAt(raw); err != nil {
+		return "", false
+	} else if integer {
+		return formatCreatedAtInstant(t)
 	}
 	// Go truncates sub-nanosecond digits and normalizes offsets with
 	// hour 24 or minute 60. Do not silently restore a different instant.
@@ -1224,6 +1301,9 @@ func validateVaultImportRecord(rec vaultRecord, tenantID string, seen map[string
 				break
 			}
 			return fmt.Errorf("missing created_at; use created_at_state: unknown explicitly")
+		}
+		if _, _, err := parseImportedIntegerCreatedAt(rec.CreatedAt); err != nil {
+			return err
 		}
 		if _, ok := normalizeKnownCreatedAt(rec.CreatedAt); !ok {
 			return fmt.Errorf("unparseable, out-of-range or inexact created_at %q", rec.CreatedAt)
@@ -1803,7 +1883,8 @@ func (s *Server) importVault(w http.ResponseWriter, r *http.Request, store func(
 		if metaMap == nil {
 			metaMap = map[string]interface{}{}
 		}
-		delete(metaMap, "text")
+		// Only a legacy string body is dropped; structured metadata.text is kept.
+		takeVaultMetadataText(metaMap)
 		metaJSON, merr := json.Marshal(metaMap)
 		if merr != nil {
 			metaJSON = []byte(`{}`)

@@ -350,6 +350,45 @@ Stop or quiesce the broker before taking backups so the stores reflect the same 
 Qdrant vectors can be rebuilt from Redis by re-embedding, but backing up the `qdrant-data`
 volume avoids that cost.
 
+### Creation times in a Vault archive
+
+`POST /admin/vault/import` checks every record before it writes any. `created_at` may be an
+RFC 3339 time, an ISO or SQLite time without a zone, or a date such as `2024-01-15`; values
+without a zone are UTC. A value made only of digits is read by its length:
+
+| Digits | Read as | Example |
+|---|---|---|
+| 8 | `YYYYMMDD` date, UTC | `20240115` |
+| 10 | Unix seconds | `1705312800` |
+| 13 | Unix milliseconds | `1705312800123` |
+
+Any other length, a sign, an impossible date such as `20240230`, or a 10- or 13-digit value that
+starts with `0` is refused. The import then answers 400, `reason` names the file, the value and
+the accepted forms, and no record in the archive is written. The date is not compared with the
+current time.
+
+**Archives that imported before and are now refused.** Earlier versions read an integer of any
+length as Unix seconds, so `2024` restored as 1970-01-01. `reason` names the first refused file.
+Extract the archive and correct `created_at` in the frontmatter of that Markdown file:
+
+- If you know the time, write it in RFC 3339, for example `created_at: 2024-01-15T00:00:00Z`.
+  A genuine count of Unix seconds with fewer than 10 digits also has to be written this way:
+  `946684800` is `2000-01-01T00:00:00Z`.
+- If you do not, leave the value empty and mark it unknown:
+
+  ```yaml
+  created_at:
+  created_at_state: unknown
+  ```
+
+Then zip the files again and repeat the import. Keep `manifest.json` in the archive. Import does
+not check its digests, so the digest of an edited file does not need updating. Also check any
+8-digit value: it was read as seconds in 1970 and is now read as a date.
+
+An archive exported by this version needs no correction. A stored integer that import would
+refuse, or read as a different time, is exported in RFC 3339, or as unknown if it does not stand
+for a usable time.
+
 ## Upgrading from the 1.x Node edition
 
 The 1.x Node/Ansible edition (last release 1.4.2) stored memories in its own Redis layout.
