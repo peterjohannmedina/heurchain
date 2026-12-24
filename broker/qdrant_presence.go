@@ -12,7 +12,28 @@ import (
 	"unicode/utf8"
 )
 
-const maxPresenceReplyBytes = 32 << 10
+const (
+	maxPresenceHeaderBytes = 8 << 10
+	maxPresenceReplyBytes  = 32 << 10 // Response body only.
+)
+
+// Also bound parsed fields for injected RoundTrippers and count repeated
+// values separately. Check before parsing any individual field.
+func presenceHeadersFit(h http.Header) bool {
+	remaining := maxPresenceHeaderBytes
+	for name, values := range h {
+		if len(values) == 0 {
+			return false
+		}
+		for _, value := range values {
+			remaining -= len(name) + len(value) + 4 // ": " and CRLF
+			if remaining < 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
 
 // Qdrant retrieves specific IDs via POST. Never ensure a collection, follow a
 // redirect, or treat a backend error (including 404) as evidence of absence.
@@ -37,12 +58,28 @@ func (q *QdrantClient) probePointOwners(ctx context.Context, tenant string, owne
 	req.Header.Set("Accept-Encoding", "identity")
 	q.setAuth(req)
 	client := *q.httpClient
+	// Apply the wire limit before net/http reads the response. Do not
+	// change the transport used by ordinary Qdrant calls or relax its cap.
+	if client.Transport == nil {
+		client.Transport = http.DefaultTransport
+	}
+	if transport, ok := client.Transport.(*http.Transport); ok {
+		limited := transport.Clone()
+		if limited.MaxResponseHeaderBytes <= 0 || limited.MaxResponseHeaderBytes > maxPresenceHeaderBytes {
+			limited.MaxResponseHeaderBytes = maxPresenceHeaderBytes
+		}
+		defer limited.CloseIdleConnections()
+		client.Transport = limited
+	}
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := client.Do(req)
 	if err != nil {
 		return 0, errPresenceUnknown
 	}
 	defer resp.Body.Close()
+	if !presenceHeadersFit(resp.Header) {
+		return 0, errPresenceUnknown
+	}
 	media, params, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if resp.StatusCode != http.StatusOK || err != nil || media != "application/json" ||
 		(params["charset"] != "" && !strings.EqualFold(params["charset"], "utf-8")) ||
@@ -51,8 +88,10 @@ func (q *QdrantClient) probePointOwners(ctx context.Context, tenant string, owne
 		resp.ContentLength > maxPresenceReplyBytes {
 		return 0, errPresenceUnknown
 	}
+	// Only EOF reveals undeclared trailers. Even an otherwise valid JSON
+	// result may describe a partial response via a late Content-Range.
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxPresenceReplyBytes+1))
-	if err != nil || len(raw) > maxPresenceReplyBytes || !utf8.Valid(raw) ||
+	if err != nil || len(raw) > maxPresenceReplyBytes || len(resp.Trailer) != 0 || !utf8.Valid(raw) ||
 		(resp.ContentLength >= 0 && resp.ContentLength != int64(len(raw))) {
 		return 0, errPresenceUnknown
 	}

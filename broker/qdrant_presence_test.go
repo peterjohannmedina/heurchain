@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -99,6 +101,7 @@ func TestIndexPresenceHTTPFailures(t *testing.T) {
 		{"unsupported encoding", func(r *http.Response) { r.Header.Set("Content-Encoding", "gzip") }},
 		{"duplicate type", func(r *http.Response) { r.Header.Add("Content-Type", "text/plain") }},
 		{"partial data", func(r *http.Response) { r.Header.Set("Content-Range", "items 0-0/2") }},
+		{"other trailer", func(r *http.Response) { r.Trailer = http.Header{"X-Note": {"partial"}} }},
 		{"length mismatch", func(r *http.Response) { r.ContentLength = int64(len(emptyPoints) + 1) }},
 		{"length over cap", func(r *http.Response) { r.ContentLength = maxPresenceReplyBytes + 1 }},
 		{"read error", func(r *http.Response) {
@@ -126,6 +129,91 @@ type failedPresenceRead struct{}
 
 func (failedPresenceRead) Read([]byte) (int, error) {
 	return 0, errors.New("synthetic truncated response")
+}
+
+func TestIndexPresenceRejectsTrailersAtEOF(t *testing.T) {
+	for _, tc := range []struct{ name, declaration string }{
+		{"declared", "Trailer: Content-Range\r\n"},
+		{"undeclared", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPresenceFixture(t)
+			f.seed(t, "t1", "one")
+			// Use the HTTP parser so the range value only appears at EOF.
+			wire := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"+
+				"Transfer-Encoding: chunked\r\n%s\r\n%x\r\n%s\r\n0\r\nContent-Range: items 0-0/2\r\n\r\n",
+				tc.declaration, len(emptyPoints), emptyPoints)
+			resp, err := http.ReadResponse(bufio.NewReader(strings.NewReader(wire)), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, declared := resp.Trailer["Content-Range"]
+			if declared != (tc.declaration != "") || resp.Trailer.Get("Content-Range") != "" {
+				t.Fatal("unexpected trailer before body read")
+			}
+			f.reply = func() *http.Response { return resp }
+			got := f.check(t, f.request(), 503, "unknown")
+			if got["error"] != "unverified_point_response" || resp.Trailer.Get("Content-Range") != "items 0-0/2" {
+				t.Fatalf("unexpected result for a late partial response: %v", got)
+			}
+		})
+	}
+}
+
+func TestIndexPresenceResponseHeaderLimit(t *testing.T) {
+	f := newPresenceFixture(t)
+	f.seed(t, "t1", "one")
+	// An injected transport can supply repeated fields without a wire limit.
+	f.reply = func() *http.Response {
+		resp := presenceReply(emptyPoints)
+		value := strings.Repeat("x", maxPresenceHeaderBytes/2)
+		resp.Header["X-Pad"] = []string{value, value}
+		return resp
+	}
+	f.check(t, f.request(), 503, "unknown")
+
+	// Leading whitespace disappears from parsed fields. Only a transport
+	// limit can reject these oversized headers before normalization.
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			t.Error(err)
+			return
+		}
+		conn, buf, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		fmt.Fprintf(buf, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"+
+			"X-Pad:%sok\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+			strings.Repeat(" ", maxPresenceHeaderBytes), len(emptyPoints), emptyPoints)
+		_ = buf.Flush()
+	}))
+	defer backend.Close()
+	q := defaultQdrantClient
+	q.baseURL = backend.URL
+	// The broker normally leaves Transport nil. Cover that path as well
+	// as an explicitly shared *http.Transport.
+	q.httpClient = &http.Client{}
+	f.check(t, f.request(), 503, "unknown")
+	q.httpClient = backend.Client()
+	shared := q.httpClient.Transport.(*http.Transport)
+	limit := shared.MaxResponseHeaderBytes
+	f.check(t, f.request(), 503, "unknown")
+	if shared.MaxResponseHeaderBytes != limit {
+		t.Fatal("diagnostic changed the shared transport")
+	}
+	// The ordinary client can still read the identical synthetic reply.
+	resp, err := backend.Client().Get(backend.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || resp.Header.Get("X-Pad") != "ok" || string(body) != emptyPoints {
+		t.Fatalf("invalid header fixture: %v", err)
+	}
 }
 
 func TestIndexPresenceReplyBound(t *testing.T) {

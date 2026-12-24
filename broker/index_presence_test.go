@@ -10,7 +10,9 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
@@ -164,6 +166,92 @@ func TestIndexPresenceReadOnly(t *testing.T) {
 	if strings.Join(commands, " ") != one+" "+one {
 		t.Fatalf("unexpected Redis commands %v", commands)
 	}
+}
+
+func TestIndexPresenceSaturation(t *testing.T) {
+	f := newPresenceFixture(t)
+	f.seed(t, "t1", "one")
+	f.seed(t, "t2", "other")
+	if _, err := f.s.db.Exec(`INSERT INTO tenants (id,name,email) VALUES ('t2','Other','test@example.test')`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Leave one connection for an ordinary request while every diagnostic
+	// slot is holding a WATCH across an in-flight retrieval.
+	pool := redis.NewClient(&redis.Options{Addr: f.mr.Addr(), PoolSize: maxConcurrentPresence + 1, PoolTimeout: time.Second})
+	defer pool.Close()
+	mux := brokerRoutes(&Server{config: f.s.config, db: f.s.db, rdb: pool})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	var wg sync.WaitGroup
+	defer func() {
+		cancel()
+		wg.Wait()
+	}()
+	entered := make(chan struct{}, maxConcurrentPresence)
+	release := make(chan struct{})
+	done := make(chan int, maxConcurrentPresence)
+	original := defaultQdrantClient.httpClient.Transport
+	defaultQdrantClient.httpClient.Transport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		_ = r.Body.Close()
+		entered <- struct{}{}
+		select {
+		case <-release:
+			return presenceReply(emptyPoints), nil
+		case <-r.Context().Done():
+			return nil, r.Context().Err()
+		}
+	})
+	for range maxConcurrentPresence {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, f.request().WithContext(ctx))
+			done <- w.Code
+		}()
+	}
+	for range maxConcurrentPresence {
+		select {
+		case <-entered:
+		case code := <-done:
+			t.Fatalf("probe exited early with %d", code)
+		case <-ctx.Done():
+			t.Fatal("probes did not reach the backend")
+		}
+	}
+	if stats := pool.PoolStats(); stats.TotalConns-stats.IdleConns != maxConcurrentPresence {
+		t.Fatalf("unexpected number of pinned connections: %+v", stats)
+	}
+
+	// Another tenant on another Server must fail before its first Redis call.
+	rec := new(commandRecorder)
+	f.s.rdb.AddHook(rec)
+	req := f.request().WithContext(ctx)
+	req.Header.Set(tenantHeaderName, "t2")
+	got := f.check(t, req, 503, "unknown")
+	if got["error"] != "diagnostic_busy" || len(rec.cmds) != 0 {
+		t.Fatalf("saturation reached Redis or returned the wrong error: %v", got)
+	}
+	read := httptest.NewRequest(http.MethodGet, "/admin/index/outbox", nil).WithContext(ctx)
+	read.Header = f.request().Header
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, read)
+	if w.Code != http.StatusOK {
+		t.Fatalf("unrelated read failed during saturation: %d", w.Code)
+	}
+
+	close(release)
+	wg.Wait()
+	defaultQdrantClient.httpClient.Transport = original
+	for range maxConcurrentPresence {
+		if code := <-done; code != http.StatusOK {
+			t.Fatalf("admitted diagnostic returned %d", code)
+		}
+	}
+	if stats := pool.PoolStats(); stats.TotalConns != stats.IdleConns || len(presenceSlots) != 0 {
+		t.Fatalf("diagnostic leaked a connection or slot: %+v", stats)
+	}
+	f.check(t, f.request(), 200, "observed")
 }
 
 func TestIndexPresenceRequestScope(t *testing.T) {
@@ -453,6 +541,9 @@ func TestIndexPresenceStaleDuringProbe(t *testing.T) {
 				return presenceReply(emptyPoints)
 			}
 			got := f.check(t, f.request().WithContext(ctx), code, "unknown")
+			if len(presenceSlots) != 0 {
+				t.Fatal("failed observation leaked a diagnostic slot")
+			}
 			if len(f.probes) != 1 || (code == 409 && got["error"] != "snapshot_changed") {
 				t.Fatalf("stale result or retry %v", got)
 			}

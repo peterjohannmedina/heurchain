@@ -18,7 +18,14 @@ import (
 // This limit applies only to the diagnostic. There is no continuation or apply.
 const maxPresenceMembers = 64
 
+// Each WATCH pins a request-pool connection across the Qdrant lookup.
+// Bound these observations across all tenants and Server instances.
+const maxConcurrentPresence = 2
+
+var presenceSlots = make(chan struct{}, maxConcurrentPresence)
+
 var (
+	errPresenceBusy       = errors.New("diagnostic busy")
 	errPresenceBudget     = errors.New("active set exceeds diagnostic budget")
 	errPresenceIncomplete = errors.New("incomplete active set")
 	errPresenceEmpty      = errors.New("no eligible records")
@@ -102,6 +109,8 @@ func (s *Server) handleAdminIndexPresence(w http.ResponseWriter, r *http.Request
 		reject(http.StatusConflict, "unknown", "no_eligible_records")
 	case redis.TxFailedErr:
 		reject(http.StatusConflict, "unknown", "snapshot_changed")
+	case errPresenceBusy:
+		reject(http.StatusServiceUnavailable, "unknown", "diagnostic_busy")
 	case errPresenceUnknown:
 		reject(http.StatusServiceUnavailable, "unknown", "unverified_point_response")
 	default:
@@ -173,6 +182,15 @@ func readPresenceMembers(ctx context.Context, rdb *redis.Client, set string) ([]
 }
 
 func observeIndexPresence(ctx context.Context, rdb *redis.Client, q *QdrantClient, tenant string) (int, int, error) {
+	// Acquire before the first Redis command. Keep the slot until Watch
+	// has closed its transaction, including on cancellation or failure.
+	select {
+	case presenceSlots <- struct{}{}:
+		defer func() { <-presenceSlots }()
+	default:
+		return 0, 0, errPresenceBusy
+	}
+
 	set := vecSetKey(tenant)
 	ids, err := readPresenceMembers(ctx, rdb, set)
 	if err != nil {
