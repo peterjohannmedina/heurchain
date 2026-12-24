@@ -117,6 +117,10 @@ initial self-hosted broker is `v0.6.1`. npm packages use `npm-v*` tags.
 - Removing an agent's usage events preserves audit history and records the removal.
 - Cooperative query visibility uses the stored agent ID when explicit author provenance is absent.
 - Session recall lists active sessions, and linked writes keep replay available for the session TTL.
+- `POST /query` scores a corpus in batches and reads text and metadata only for the memories it
+  returns, or in small batches when a metadata filter needs them. With a large synthetic tenant,
+  one query could exhaust the broker's memory. The response is encoded one result at a
+  time. Results with equal scores are now ordered by ID; their order was arbitrary.
 - `GET /memory/manifest`, the tenant summary on `GET /` and `GET /agent/{agent_id}` read a
   corpus in batches of 256 and leave embeddings in Redis. With a large synthetic tenant, one of
   these calls could exhaust the broker's memory. `GET /agent/{agent_id}` also encodes its response

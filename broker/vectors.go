@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"slices"
 	"sort"
 	"time"
 
@@ -227,112 +228,240 @@ func listVecIDs(ctx context.Context, rdb *redis.Client, tenantID string) ([]stri
 	return ids, nil
 }
 
-func searchVecs(ctx context.Context, rdb *redis.Client, tenantID, agentID string, tagFilter []string, query []float32, topK int, threshold float32, crossAgent bool) ([]searchResult, error) {
-	ids, err := listVecIDs(ctx, rdb, tenantID)
-	if err != nil {
-		return nil, err
-	}
-	if len(ids) == 0 {
-		return []searchResult{}, nil
-	}
+const (
+	// queryReadBatch is how many records the /query scan scores per round trip,
+	// and how many runners-up it keeps beyond topK.
+	queryReadBatch = 256
+	// queryBodyBatch is the batch size for reads that include text or metadata,
+	// which can be hundreds of kilobytes per record.
+	queryBodyBatch = 16
+	// queryScanAttempts bounds how often a result cut short by concurrent
+	// changes is scanned again.
+	queryScanAttempts = 3
+)
 
-	// Phase 7 (cooperative): when the flag is on and the caller declares an
-	// agent, agent_id becomes "who is asking" and the result set is what that
-	// agent may see (own + shared + non-isolated peers + legacy) rather than an
-	// exact author match. Loaded once per request so the per-document check is
-	// a map lookup. Flag off => nil => the exact-match path below is unchanged.
-	var isolated map[string]bool
-	if crossAgent && agentID != "" {
-		isolated = loadIsolatedAgents(ctx, rdb, tenantID)
-	}
-
-	// Fetch all vector hashes in a single pipeline round-trip.
-	pipe := rdb.Pipeline()
-	cmds := make([]*redis.MapStringStringCmd, len(ids))
-	forgotten := make([]*redis.IntCmd, len(ids))
-	for i, id := range ids {
-		cmds[i] = pipe.HGetAll(ctx, vecKey(tenantID, id))
-		forgotten[i] = pipe.Exists(ctx, memoryTombstoneKey(tenantID, id))
-	}
-	if _, err := pipe.Exec(ctx); err != nil && err != redis.Nil {
-		return nil, fmt.Errorf("pipeline fetch: %w", err)
-	}
-
-	results := make([]searchResult, 0, len(ids))
-	for i, id := range ids {
-		// A lifecycle tombstone hides any residue under this ID.
-		if tombstoneHidden(forgotten[i]) {
-			continue
-		}
-		data, err := cmds[i].Result()
-		if err != nil || len(data) == 0 {
-			continue
-		}
-		if !matchesMemoryContext(ctx, id, data) {
-			continue
-		}
-
-		// Filter by agent when requested. Flag off: legacy exact-author match.
-		// Flag on: cooperative visibility (own + shared + non-isolated + legacy).
-		if agentID != "" {
-			if crossAgent {
-				if !visibleToRequester(agentID, authorField(data), data["visibility"], data["visibility_agents"], isolated) {
-					continue
-				}
-			} else if data["agent_id"] != agentID {
+// queryScoreFields are the hash fields that decide whether a record matches and
+// how it scores. Metadata is included only when a structured filter reads it.
+func queryScoreFields(ctx context.Context) (fields []string, batch int) {
+	fields, batch = []string{"embedding", "created_by", "visibility", "visibility_agents"}, queryReadBatch
+	filters, _ := ctx.Value(memoryFilterContextKey{}).(*memoryFilters)
+	for _, field := range memoryFilterFields {
+		if field == "metadata" {
+			if filters == nil || len(filters.Metadata) == 0 {
 				continue
 			}
+			batch = queryBodyBatch
 		}
-
-		// Filter by tag when requested. Untagged vectors are excluded when a
-		// filter is supplied; surfaced normally when no filter is supplied.
-		vecTags := parseTags(data["tags"])
-		if !tagsIntersect(vecTags, tagFilter) {
-			continue
-		}
-
-		var embedding []float32
-		if err := json.Unmarshal([]byte(data["embedding"]), &embedding); err != nil {
-			continue
-		}
-
-		score := cosine(query, embedding)
-		if score < threshold {
-			continue
-		}
-
-		meta := json.RawMessage(data["metadata"])
-		if len(meta) == 0 || !json.Valid(meta) {
-			meta = json.RawMessage(`{}`)
-		}
-
-		results = append(results, searchResult{
-			ID:             id,
-			Score:          score,
-			AgentID:        data["agent_id"],
-			Tags:           vecTags,
-			Metadata:       meta,
-			Text:           data["text"],
-			CreatedAt:      displayCreatedAt(data["created_at"]),
-			CreatedAtState: data["created_at_state"],
-		})
+		fields = append(fields, field)
 	}
+	return fields, batch
+}
 
-	sort.Slice(results, func(i, j int) bool {
-		return results[i].Score > results[j].Score
-	})
-	if topK > 0 && len(results) > topK {
-		results = results[:topK]
+// queryResultFields are what a returned record needs: everything that is
+// checked again, and the bodies.
+var queryResultFields = append([]string{"embedding", "created_by", "visibility", "visibility_agents", "created_at_state", "text"}, memoryFilterFields...)
+
+// readQueryRecords reads fields of each record in batches and passes them to
+// visit in ids order. A missing or forgotten record has no fields.
+func readQueryRecords(ctx context.Context, rdb *redis.Client, tenantID string, ids, fields []string, batchSize int, visit func(i int, data map[string]string)) error {
+	for start := 0; start < len(ids); start += batchSize {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		batch := ids[start:min(start+batchSize, len(ids))]
+		pipe := rdb.Pipeline()
+		cmds := make([]*redis.SliceCmd, len(batch))
+		forgotten := make([]*redis.IntCmd, len(batch))
+		for i, id := range batch {
+			cmds[i] = pipe.HMGet(ctx, vecKey(tenantID, id), fields...)
+			forgotten[i] = pipe.Exists(ctx, memoryTombstoneKey(tenantID, id))
+		}
+		if _, err := pipe.Exec(ctx); err != nil {
+			return fmt.Errorf("pipeline fetch: %w", err)
+		}
+		for i := range batch {
+			// A lifecycle tombstone hides any residue under this ID.
+			if tombstoneHidden(forgotten[i]) {
+				visit(start+i, nil)
+				continue
+			}
+			visit(start+i, hashFieldMap(fields, cmds[i].Val()))
+		}
+	}
+	return nil
+}
+
+// searchResultBefore orders by score, best first. Equal scores order by ID, so
+// which of them survive a top-K cut does not depend on the scan order.
+func searchResultBefore(a, b searchResult) bool {
+	if a.Score != b.Score {
+		return a.Score > b.Score
+	}
+	return a.ID < b.ID
+}
+
+// searchVecs returns the topK best matches among the tenant's vectors, or every
+// match when topK is not positive.
+func searchVecs(ctx context.Context, rdb *redis.Client, tenantID, agentID string, tagFilter []string, query []float32, topK int, threshold float32, crossAgent bool) ([]searchResult, error) {
+	var results []searchResult
+	for attempt := 1; ; attempt++ {
+		var short bool
+		var err error
+		results, short, err = scanVecs(ctx, rdb, tenantID, agentID, tagFilter, query, topK, threshold, crossAgent)
+		if err != nil {
+			return nil, err
+		}
+		if !short || attempt == queryScanAttempts {
+			break
+		}
 	}
 
 	// Record retrievals so the ACT-R activation model reflects real usage.
-	ids = make([]string, len(results))
+	ids := make([]string, len(results))
 	for i := range results {
 		ids[i] = results[i].ID
 	}
 	bumpAccessCounts(ctx, rdb, tenantID, ids)
 
 	return results, nil
+}
+
+// scanVecs scores the corpus in batches on the fields that decide a match, and
+// then reads the winners in full, so text is only ever held for winners.
+//
+// A record can change between the two reads, so the second one decides again:
+// the match and the score come from the same read as the returned fields. A
+// winner that no longer matches, or now ranks lower, gives way to the next best.
+// short reports that so many gave way that the result is not full although
+// lower-ranked matches were left out.
+func scanVecs(ctx context.Context, rdb *redis.Client, tenantID, agentID string, tagFilter []string, query []float32, topK int, threshold float32, crossAgent bool) (results []searchResult, short bool, err error) {
+	ids, err := listVecIDs(ctx, rdb, tenantID)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(ids) == 0 {
+		return []searchResult{}, false, nil
+	}
+
+	// Phase 7 (cooperative): when the flag is on and the caller declares an
+	// agent, agent_id becomes "who is asking" and the result set is what that
+	// agent may see (own + shared + non-isolated peers + legacy) rather than an
+	// exact author match. Loaded once per scan so the per-document check is
+	// a map lookup. Flag off => nil => the exact-match path below is unchanged.
+	var isolated map[string]bool
+	if crossAgent && agentID != "" {
+		isolated = loadIsolatedAgents(ctx, rdb, tenantID)
+	}
+
+	match := func(id string, data map[string]string) (float32, bool) {
+		if len(data) == 0 || !matchesMemoryContext(ctx, id, data) {
+			return 0, false
+		}
+		// Filter by agent when requested. Flag off: legacy exact-author match.
+		// Flag on: cooperative visibility (own + shared + non-isolated + legacy).
+		if agentID != "" {
+			if crossAgent {
+				if !visibleToRequester(agentID, authorField(data), data["visibility"], data["visibility_agents"], isolated) {
+					return 0, false
+				}
+			} else if data["agent_id"] != agentID {
+				return 0, false
+			}
+		}
+		// Filter by tag when requested. Untagged vectors are excluded when a
+		// filter is supplied; surfaced normally when no filter is supplied.
+		if !tagsIntersect(parseTags(data["tags"]), tagFilter) {
+			return 0, false
+		}
+		var embedding []float32
+		if err := json.Unmarshal([]byte(data["embedding"]), &embedding); err != nil {
+			return 0, false
+		}
+		score := cosine(query, embedding)
+		return score, score >= threshold
+	}
+
+	type candidate struct {
+		searchResult
+		read, gone bool
+	}
+	candidates := []candidate{}
+	rank := func() {
+		sort.Slice(candidates, func(i, j int) bool {
+			return searchResultBefore(candidates[i].searchResult, candidates[j].searchResult)
+		})
+	}
+	// Unread candidates are an ID and a score, so keeping a batch of runners-up
+	// is cheap. Matches ranked below worstKept were left out.
+	keep := topK + queryReadBatch
+	var worstKept searchResult
+	truncated := false
+	trim := func() {
+		if topK > 0 && len(candidates) > keep {
+			rank()
+			candidates = candidates[:keep]
+			worstKept, truncated = candidates[keep-1].searchResult, true
+		}
+	}
+
+	fields, batch := queryScoreFields(ctx)
+	if err := readQueryRecords(ctx, rdb, tenantID, ids, fields, batch, func(i int, data map[string]string) {
+		if score, ok := match(ids[i], data); ok {
+			candidates = append(candidates, candidate{searchResult: searchResult{ID: ids[i], Score: score}})
+			if len(candidates) == keep+queryReadBatch {
+				trim()
+			}
+		}
+	}); err != nil {
+		return nil, false, err
+	}
+	trim()
+
+	// Every round reads at least one more candidate, so this ends.
+	for {
+		rank()
+		top := candidates
+		if topK > 0 {
+			top = top[:min(topK, len(top))]
+		}
+		var unread []int
+		var unreadIDs []string
+		for i := range top {
+			if !top[i].read {
+				unread, unreadIDs = append(unread, i), append(unreadIDs, top[i].ID)
+			}
+		}
+		if len(unread) == 0 {
+			results = make([]searchResult, len(top))
+			for i := range top {
+				results[i] = top[i].searchResult
+			}
+			return results, truncated && len(top) < topK, nil
+		}
+		if err := readQueryRecords(ctx, rdb, tenantID, unreadIDs, queryResultFields, queryBodyBatch, func(i int, data map[string]string) {
+			c := &top[unread[i]]
+			score, ok := match(c.ID, data)
+			fresh := searchResult{ID: c.ID, Score: score}
+			if !ok || (truncated && searchResultBefore(worstKept, fresh)) {
+				c.gone = true
+				return
+			}
+			meta := json.RawMessage(data["metadata"])
+			if len(meta) == 0 || !json.Valid(meta) {
+				meta = json.RawMessage(`{}`)
+			}
+			fresh.AgentID = data["agent_id"]
+			fresh.Tags = parseTags(data["tags"])
+			fresh.Metadata = meta
+			fresh.Text = data["text"]
+			fresh.CreatedAt = displayCreatedAt(data["created_at"])
+			fresh.CreatedAtState = data["created_at_state"]
+			c.searchResult, c.read = fresh, true
+		}); err != nil {
+			return nil, false, err
+		}
+		candidates = slices.DeleteFunc(candidates, func(c candidate) bool { return c.gone })
+	}
 }
 
 // bumpAccessCounts increments the access_count field for each retrieved
