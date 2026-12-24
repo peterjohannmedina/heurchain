@@ -60,6 +60,10 @@ initial self-hosted broker is `v0.6.1`. npm packages use `npm-v*` tags.
 
 ## Unreleased
 
+- Archiving never copies a forgotten memory into the vault. A Redis restore from before a Forget,
+  or an older broker, can put a record back beside its tombstone; the background sweeps, the vault
+  flush and `POST /promote` moved it to the archived tier. They now leave it alone. A ranked sweep
+  no longer counts such a record toward its cut or `demote_min_working_set`, or stops at it.
 - The automatic recall hook (1.3.0-oss.3) escapes `<` and `>` in recalled text, record IDs and
   agent IDs, tells the model so, replaces control characters with spaces and keeps each record
   on one line, so a stored memory can no longer close the `<heurchain-recall>` block that
