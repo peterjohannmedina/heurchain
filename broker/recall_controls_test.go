@@ -37,6 +37,31 @@ func TestRecallScopeValidityAndKind(t *testing.T) {
 	}
 }
 
+func TestSearchAsOfPreservesSubsecondBoundary(t *testing.T) {
+	f := newRecallFixture(t)
+	const boundary = "2026-03-15T00:00:00.123456789Z"
+	for id, field := range map[string]string{"prior": "valid_until", "current": "valid_from"} {
+		w := f.call(t, "/store", map[string]interface{}{
+			"id": id, "text": "calibration", "embedding": []float32{1, 0},
+			"metadata": map[string]string{field: boundary},
+		})
+		if w.Code != http.StatusOK {
+			t.Fatal(w.Body.String())
+		}
+	}
+	for at, want := range map[string]string{
+		"2026-03-15T00:00:00.123456788Z":      "prior",
+		"2026-03-15T01:00:00.123456789+01:00": "current",
+	} {
+		hits, _ := f.search(t, map[string]interface{}{
+			"text": "calibration", "retrieval_mode": "lexical", "as_of": at,
+		})
+		if len(hits) != 1 || hits[0].ID != want {
+			t.Errorf("as_of %s: got %v, want only %s", at, hits, want)
+		}
+	}
+}
+
 func TestLexicalSearchWorksWithoutDenseBackends(t *testing.T) {
 	f := newRecallFixture(t)
 	f.store(t, "source", "unique calibration phrase", "reader", nil, 1)

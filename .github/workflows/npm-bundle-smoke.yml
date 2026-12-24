@@ -24,6 +24,11 @@ on:
       - "skills/**"
       - ".github/workflows/npm-bundle-smoke.yml"
       - ".github/scripts/vault-roundtrip.sh"
+  workflow_call: # npm-publish.yml publishes only if this passes
+    inputs:
+      require_prebuilt_image:
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       require_prebuilt_image:
