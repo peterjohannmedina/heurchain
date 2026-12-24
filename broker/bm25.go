@@ -349,7 +349,7 @@ func removeBM25Index(ctx context.Context, rdb *redis.Client, tenantID, docID str
 
 var bm25MoveScript = redis.NewScript(`
 -- A forgotten memory can come back beside its tombstone (KEYS[9]) through an
--- older broker or a Redis restore. Never copy its text into the vault.
+-- older broker or keys loaded from an older dump. Never copy its text into the vault.
 if redis.call('EXISTS', KEYS[9]) == 1 then return 0 end
 local floor = tonumber(ARGV[7])
 if floor > 0 and (redis.call('SCARD', KEYS[3]) <= floor or redis.call('SISMEMBER', KEYS[3], ARGV[1]) == 0) then

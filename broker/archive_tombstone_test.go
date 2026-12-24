@@ -9,8 +9,9 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// A pre-forget Redis restore or a tombstone-unaware broker can put a forgotten
-// memory's hash back next to its tombstone. Reads hide it. Archiving must leave
+// Keys loaded into a running Redis from an older dump, or a tombstone-unaware
+// broker, can put a forgotten memory's hash back next to its tombstone. (A full
+// restore replaces the tombstone as well.) Reads hide it. Archiving must leave
 // it alone too: a move would copy the forgotten text into the vault tier.
 
 // seedForgottenResidue stores id as an old, never-read record, which every
