@@ -1,24 +1,28 @@
 # Installing HeurChain (self-hosted, broker 0.6.9-oss.1)
 
 Two supported paths: Docker Compose (recommended) or a native Linux service.
-Both run the same broker binary and need the same three services:
+Both run the same broker binary with the following dependencies.
 
 | Service | Role | Required |
 |---|---|---|
 | Redis 7 | Memories, BM25 index, sessions, cache | Yes |
 | SQLite (built in) | Tenants, API keys, audit, schema version | Yes, no separate install |
-| Embedder | Ollama (`nomic-embed-text`) or any OpenAI-compatible `/v1/embeddings` endpoint | Yes: `/store` fails without it |
-| Qdrant | Dense vector search | Strongly recommended. Without it, stores succeed with an "indexing incomplete" warning and search falls back to BM25 only |
+| Embedder | Ollama (`nomic-embed-text`) or any OpenAI-compatible `/v1/embeddings` endpoint | Required for text-only writes. [Lexical-only search](#troubleshooting-lexical-only-search-and-embedding-failures) skips it. |
+| Qdrant | Dense vector search | Strongly recommended. If Qdrant fails after embedding succeeds, hybrid search can still return BM25 matches. |
 
 ## Docker Compose
 
 Requirements: Docker Engine with Compose 2.20 or later, about 2 GB RAM, and about 4 GB of disk for
 the images and model (about 0.5 GB with an embedder you already run, below).
 
-The quickest path is the npm package: `npx heurchain init && npx heurchain up` does the steps
-below for you ([npm](https://www.npmjs.com/package/heurchain)).
+With Node 20 or later, you can use the [npm package](https://www.npmjs.com/package/heurchain)
+in Bash or PowerShell without cloning the repository.
 
-Run the Bash block in Bash or Git Bash. PowerShell users can use the next block.
+1. Run `npx heurchain init` to set up `./heurchain-server`.
+2. If `init` succeeds, run `npx heurchain up` without changing directories.
+
+To build from a clone instead, use the first block for Bash or Git Bash and the
+second for PowerShell.
 Use the default port shown here, or change the URL in the examples to match
 `HEURCHAIN_PORT` from `deploy/.env`.
 
@@ -70,8 +74,11 @@ embedder you already have instead, set in `deploy/.env`
 HEURCHAIN_EMBEDDER_COMPOSE=compose.no-embedder.yaml
 ```
 
-and point `embed:` in `deploy/broker.yaml` at it. The Ollama image is then neither started nor
-downloaded. `npx heurchain init --embedder host-ollama` or `--embedder openai` writes both.
+and point `embed:` in `deploy/broker.yaml` at it. This skips the bundled Ollama download and
+startup. The broker still requests embeddings. For host Ollama, the npm command
+`npx heurchain init --embedder host-ollama` writes both settings. For an OpenAI-compatible
+server, run `npx heurchain init` with `--embedder openai`, `--embed-url` (the full
+embeddings URL) and `--embed-model` (the model name).
 
 - **Ollama on the host:** `provider: ollama`, `ollama_url: "http://host.docker.internal:11434"`
   (the broker container resolves `host.docker.internal` to the host), then
@@ -152,6 +159,74 @@ logs before relying on search. A complete smoke test returns the same ID and the
 port decision from the separate search request.
 
 `GET /openapi.json` describes every endpoint.
+
+## Troubleshooting lexical-only search and embedding failures
+
+To find an existing memory while the embedder or Qdrant is down, send
+`"retrieval_mode":"lexical"` in the body of [`POST /search`](../broker/qdrant.go).
+This [search mode](../broker/recall_options.go) uses Redis BM25 and skips query
+embedding and Qdrant for that request only. There is no broker-wide lexical-only setting.
+
+Reuse the headers from [Try it](#try-it) and words from a stored, active memory.
+If the example write succeeded, look for its `id` in `results`.
+
+```bash
+curl -sS -i http://127.0.0.1:8080/search "${H[@]}" \
+  -d '{"text":"staging database port","retrieval_mode":"lexical"}'
+```
+
+```powershell
+# PowerShell 7
+$Lexical = Invoke-WebRequest http://127.0.0.1:8080/search -Method Post -Headers $MemoryHeaders `
+  -ContentType 'application/json' -Body '{"text":"staging database port","retrieval_mode":"lexical"}' `
+  -SkipHttpErrorCheck
+$Lexical.StatusCode
+$Lexical.Content
+```
+
+Repeat the search with just `{"text":"staging database port"}` for the default
+`hybrid` mode. Check `retrieval.options.retrieval_mode` and compare the
+[backend statuses](../broker/recall.go) under `retrieval`, even if `results` is empty.
+
+| What you see | What it means and what to do |
+|---|---|
+| Lexical search, `200`, `bm25_status: "ok"`, `dense_status: "skipped"` | Keyword search ran as requested. The broker omits `embedding_model`. |
+| Hybrid search, `200`, `bm25_status: "ok"`, `dense_status: "failed"` | The broker obtained a query vector but dense retrieval failed. Only keyword matches remain. Check Qdrant and the broker logs. |
+| Hybrid or dense search, `500`, `"error":"embedding failed"` | The broker stopped before retrieval. Retry explicitly with `lexical` while you fix the embedder. |
+| `POST /search`, `503`, `"error":"search unavailable"` | Check the broker logs. This can happen if both hybrid backends fail or the only requested backend fails, such as Qdrant in `dense` mode. |
+| Text-only [`POST /store` or `POST /query`](../broker/handlers.go), `503`, `"error":"embedding service unavailable"` | The broker could not generate a vector. The failed write saved nothing. Both routes also accept a caller-supplied `embedding`. |
+| `POST /store`, `202`, `stored: true`, `indexed: false` | The record was saved but indexing is incomplete. Check the `warning` and broker logs. If you retry, use the same content and the returned `id`. |
+
+`GET /health` checks Redis and SQLite. [`GET /ready`](../broker/readiness.go) also
+checks Qdrant and returns `503` with `status: "not_ready"` if that check fails.
+Check `QDRANT_URL` (Compose sets `http://qdrant:6333`) and, for
+`qdrant: "unauthorized"`, `QDRANT_API_KEY`. Neither endpoint probes the embedder.
+
+To test embedding without writing a memory, use the same headers to send
+`{"text":"probe"}` to `POST /embed`. Expect `200` with an `embedding` array or
+`500` with `"error":"embedding failed"` on provider failure.
+
+### Check the embedding provider
+
+The broker [selects one provider](../broker/embed.go). A failed Ollama request
+never falls back to OpenAI, even with `OPENAI_API_KEY` set. Check the `embed`
+section in [`deploy/broker.yaml`](../deploy/broker.yaml) and restart the broker
+after changing it.
+
+- For bundled Ollama, use `provider: ollama`, `ollama_url: "http://ollama:11434"`
+  and `ollama_model: "nomic-embed-text"`. Confirm the [model pull](#docker-compose) succeeded.
+- For an [OpenAI-compatible endpoint](#using-an-embedder-you-already-run), set
+  `provider: openai`, `openai_model` and the full `openai_url` ending in
+  `/v1/embeddings`. Set the URL explicitly for a local server because it defaults
+  to `https://api.openai.com/v1/embeddings`. If `openai_key` is absent or empty,
+  the broker reads `OPENAI_API_KEY` from its environment.
+- With `provider` unset, the [config loader](../broker/config.go) chooses Ollama
+  at `http://localhost:11434` if you omit `ollama_url`, and `openai` if you set
+  `ollama_url: ""`. With `provider: ollama`, an empty URL stops startup.
+
+After recovery, repeat the hybrid search. Look for `bm25_status: "ok"`,
+`dense_status: "ok"` and the expected `embedding_model` under `retrieval`
+(`ollama:nomic-embed-text` with the bundled defaults).
 
 ## Connecting agents over MCP
 
@@ -275,6 +350,45 @@ Stop or quiesce the broker before taking backups so the stores reflect the same 
 Qdrant vectors can be rebuilt from Redis by re-embedding, but backing up the `qdrant-data`
 volume avoids that cost.
 
+### Creation times in a Vault archive
+
+`POST /admin/vault/import` checks every record before it writes any. `created_at` may be an
+RFC 3339 time, an ISO or SQLite time without a zone, or a date such as `2024-01-15`; values
+without a zone are UTC. A value made only of digits is read by its length:
+
+| Digits | Read as | Example |
+|---|---|---|
+| 8 | `YYYYMMDD` date, UTC | `20240115` |
+| 10 | Unix seconds | `1705312800` |
+| 13 | Unix milliseconds | `1705312800123` |
+
+Any other length, a sign, an impossible date such as `20240230`, or a 10- or 13-digit value that
+starts with `0` is refused. The import then answers 400, `reason` names the file, the value and
+the accepted forms, and no record in the archive is written. The date is not compared with the
+current time.
+
+**Archives that imported before and are now refused.** Earlier versions read an integer of any
+length as Unix seconds, so `2024` restored as 1970-01-01. `reason` names the first refused file.
+Extract the archive and correct `created_at` in the frontmatter of that Markdown file:
+
+- If you know the time, write it in RFC 3339, for example `created_at: 2024-01-15T00:00:00Z`.
+  A genuine count of Unix seconds with fewer than 10 digits also has to be written this way:
+  `946684800` is `2000-01-01T00:00:00Z`.
+- If you do not, leave the value empty and mark it unknown:
+
+  ```yaml
+  created_at:
+  created_at_state: unknown
+  ```
+
+Then zip the files again and repeat the import. Keep `manifest.json` in the archive. Import does
+not check its digests, so the digest of an edited file does not need updating. Also check any
+8-digit value: it was read as seconds in 1970 and is now read as a date.
+
+An archive exported by this version needs no correction. A stored integer that import would
+refuse, or read as a different time, is exported in RFC 3339, or as unknown if it does not stand
+for a usable time.
+
 ## Upgrading from the 1.x Node edition
 
 The 1.x Node/Ansible edition (last release 1.4.2) stored memories in its own Redis layout.
@@ -314,6 +428,15 @@ and concurrent operations. Native installs can set `HEURCHAIN_VAULT_SCRATCH_DIR`
 existing writable directory with capacity for those operations. By default native installs
 use the operating system's temporary directory. Linux and macOS unlink the open
 scratch file immediately. On Windows, scratch files are removed when the request ends.
+
+For an active ID, restore compares the exact body text, including whitespace.
+An identical body is a replay: the active record keeps its own tags, metadata, agent,
+namespace and creation time, and differences in them are not reported. A different body
+leaves the current record intact, including when its active membership is missing or
+another writer stored it while the restore was running. Both count toward `skipped`.
+The `conflicted` count includes only differing bodies. The `conflicted_ids` array lists
+the first 100 such IDs in archive order and is empty when there are none. If more were
+skipped, `conflicted_ids_truncated` is true and the count still covers all conflicts.
 
 An identical replay of active content with the same record kind restores missing
 membership and queues indexing while preserving the content revision and history.

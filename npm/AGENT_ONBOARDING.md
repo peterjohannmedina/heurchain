@@ -61,21 +61,25 @@ Keep secrets/private reasoning out of all memories and checkpoints.
 
 ### `POST /store` — write a memory item
 
+This example uses fictional IDs. Choose a unique ID for the new memory and
+use your own agent and session IDs.
+
 ```json
 {
-  "text":     "the content to remember",
-  "agent_id": "kimi",
-  "tags":     ["fact", "project-context"],
+  "id":       "example-orchard-map-001",
+  "text":     "The orchard map uses blue markers for pear trees.",
+  "agent_id": "example-map-editor",
+  "tags":     ["decision", "project-context"],
   "metadata": {
-    "session_id": "ses_abc123",
-    "source":     "user-statement",
-    "project":    "openclaw"
+    "session_id": "ses_example_001",
+    "source":     "design-note",
+    "project":    "example-orchard"
   }
 }
 ```
 
 Optional top-level fields:
-- `id` — stable key for this item. Auto-UUID if omitted. Reposting with the same `id` overwrites (safe to retry on transient errors).
+- `id` — stable key for this item. If omitted, the server assigns a UUID.
 - `embedding` (float[]) — bring your own 768-dim vector. Omit to let the server embed via BAAI/bge-base-en-v1.5.
 - `namespace` — decay tier: `ops` | `notes` | `self`. Default `notes`.
 
@@ -96,10 +100,35 @@ Pick `self` for anything you would be annoyed to lose in a month. An
 unrecognised value returns `400` rather than silently falling back, so a typo
 cannot quietly retier your memories.
 
-Response `200`:
+#### Verify the write and read it back
+
+Check that `stored` is `true` and the returned `id` matches the one you sent.
+These examples show selected response fields.
+
+HTTP `200` means the memory was stored and indexed.
+
 ```json
-{ "id": "uuid-or-your-id", "stored": true }
+{ "id": "example-orchard-map-001", "stored": true, "indexed": true }
 ```
+
+HTTP `202` means the memory was stored but indexing is incomplete.
+There is no need to resend the write.
+
+```json
+{ "id": "example-orchard-map-001", "stored": true, "indexed": false }
+```
+
+Use `POST /memory/get` with the same ID to check the saved text against the
+original decision and inspect the current revision.
+
+```json
+{ "id": "example-orchard-map-001" }
+```
+
+If the write times out, look up that ID first. Retry only if needed, using
+the same ID and content.
+For corrections, use `POST /memory/update` with the reviewed revision in
+`expected_revision` and a reason.
 
 ---
 
@@ -263,6 +292,8 @@ Conditionally archives one active memory if its activation is below the configur
 threshold. It is not a retrieval boost: archived memories are not returned by active
 search or query. Use this only to explicitly archive a memory, not to confirm a fact.
 The explicit single-memory operation is not subject to the consolidation dry-run setting.
+A missing or forgotten ID returns 404. Retrying an archived ID returns HTTP 200 with
+`promoted: false`, `reason: already_vaulted` and `activation: null`, and moves nothing.
 
 ### `POST /vault/flush-working-memory`
 

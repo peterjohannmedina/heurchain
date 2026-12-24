@@ -285,6 +285,8 @@ Conditionally archives one active memory if its activation is below the configur
 threshold. It is not a retrieval boost: archived memories are not returned by active
 search or query. Use this only to explicitly archive a memory, not to confirm a fact.
 The explicit single-memory operation is not subject to the consolidation dry-run setting.
+A missing or forgotten ID returns 404. Retrying an archived ID returns HTTP 200 with
+` + "`promoted: false`" + `, ` + "`reason: already_vaulted`" + ` and ` + "`activation: null`" + `, and moves nothing.
 
 ### ` + "`POST /vault/flush-working-memory`" + `
 
@@ -615,7 +617,7 @@ var discoveryJSON = discoverySpec{
 		{
 			Path:         "/promote",
 			Method:       "POST",
-			Summary:      "Conditionally archive one active memory below the configured activation threshold. Does not boost retrieval.",
+			Summary:      "Conditionally archive one active memory below the configured activation threshold. Does not boost retrieval. Archived IDs return already_vaulted. Missing IDs return 404.",
 			AuthRequired: true,
 		},
 		{
