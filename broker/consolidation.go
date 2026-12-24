@@ -396,7 +396,11 @@ func promoteSingleDocOnce(ctx context.Context, rdb *redis.Client, tenantID, docI
 	if err != nil {
 		return false, 0, true, err
 	}
-	if len(data) == 0 {
+	forgotten, err := memoryForgotten(ctx, rdb, tenantID, docID)
+	if err != nil {
+		return false, 0, true, err
+	}
+	if len(data) == 0 || forgotten {
 		return false, 0, true, fmt.Errorf("document not found")
 	}
 
