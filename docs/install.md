@@ -272,8 +272,36 @@ Stop or quiesce the broker before taking backups so the stores reflect the same 
   `vault.path` setting is accepted for compatibility and has no effect.
 - Back up SQLite with `sqlite3 /var/lib/heurchain/broker.db ".backup broker-backup.db"`.
 
-Qdrant vectors can be rebuilt from Redis by re-embedding, but backing up the `qdrant-data`
-volume avoids that cost.
+That SQLite path is for a native install. On Compose the database is inside the
+`broker-data` volume and the broker image has no `sqlite3`, so stop the stack, copy the
+three stores out, and run `sqlite3` on the copy:
+
+```bash
+BACKUP="heurchain-backup-$(date +%Y%m%d-%H%M%S)" &&
+  (umask 077 && mkdir "$BACKUP") &&
+  docker compose -f deploy/compose.yaml stop &&
+  docker compose -f deploy/compose.yaml cp redis:/data "$BACKUP/redis-data" &&
+  docker compose -f deploy/compose.yaml cp broker:/var/lib/heurchain "$BACKUP/broker-data" &&
+  docker compose -f deploy/compose.yaml cp qdrant:/qdrant/storage "$BACKUP/qdrant-data" &&
+  sqlite3 "$BACKUP/broker-data/broker.db" ".backup '$BACKUP/broker-backup.db'" &&
+  echo "Backup complete: $BACKUP"
+docker compose -f deploy/compose.yaml start
+```
+
+The directory holds every memory and the API key hashes. On Linux and macOS it is created
+readable only by you; on Windows, keep it in a folder that other users cannot open. A
+complete backup prints `Backup complete` and contains `broker-backup.db`; delete a directory
+without that file. Always copy into a new directory: when the target already exists,
+`docker compose cp` puts the new copy inside it and leaves the old files where a restore
+would read them.
+
+Back up the `qdrant-data` volume (Qdrant's storage directory on a native install) at the
+same time. The broker does not rebuild lost Qdrant data. Redis marks each record as already
+indexed, so the background indexer does not queue it again, and there is no bulk reindex
+command. After a loss, keyword search still works, but search by meaning misses the affected
+memories. `/ready` does not detect this: it checks that Qdrant answers, and always reports
+`"index_coverage": "not_checked"`. Storing a memory again with the same ID and content
+indexes that one memory again.
 
 Keep the backup with a few read-only facts recorded at the same time. A restore drill
 compares the restored copy against them:
@@ -282,10 +310,12 @@ compares the restored copy against them:
   `redis-cli` (prefix `docker compose -f deploy/compose.yaml exec redis` on Compose):
 
   ```bash
-  redis-cli SCARD "tenant:$TENANT:vecs"                                    # active
-  redis-cli --scan --pattern "tenant:$TENANT:vault:*" | wc -l              # archived
-  redis-cli --scan --pattern "tenant:$TENANT:memory:forgotten:*" | wc -l   # forgotten
+  redis-cli SCARD "tenant:$TENANT:vecs"
+  redis-cli --scan --pattern "tenant:$TENANT:vault:*" | wc -l
+  redis-cli --scan --pattern "tenant:$TENANT:memory:forgotten:*" | wc -l
   ```
+
+  They print the active, archived and forgotten counts, in that order.
 
   Don't compare `DBSIZE`. Auth-cache and rate-limit keys expire, so the total key
   count falls after a backup even though nothing was lost.
@@ -301,6 +331,9 @@ The drill shows that a backup restores and is consistent. It never touches the r
 stack: it works on copies in a scratch directory, with its own Redis container and
 broker port.
 
+Run it in a Linux, macOS or WSL shell. Git Bash on Windows rewrites the container path in
+step 2, so the drill Redis would start empty and a good backup would look lost.
+
 > **STOP.** The drill never needs the live Redis, SQLite file or Qdrant, the Compose
 > project, or the `redis-data`, `broker-data` and `qdrant-data` volumes. If a step
 > would read from or write to any of those, stop. Restoring over live data is a
@@ -313,10 +346,13 @@ broker port.
 
    ```bash
    DRILL=/tmp/heurchain-restore-drill
-   mkdir "$DRILL"      # fails if a previous drill was not cleaned up
-   cp -r /path/to/backup/redis-data "$DRILL/redis-data"
-   cp /path/to/backup/broker-backup.db "$DRILL/broker.db"
+   (umask 077 && mkdir "$DRILL") &&
+     cp -r /path/to/backup/redis-data "$DRILL/redis-data" &&
+     cp /path/to/backup/broker-backup.db "$DRILL/broker.db"
    ```
+
+   If `mkdir` reports that the directory exists, a previous drill was not cleaned up, and
+   nothing is copied. Clean up as in step 6 first.
 
 2. Start a throwaway Redis on the copy. Give it a name and a loopback port that the
    live stack does not use. Plain `docker run` keeps it outside the Compose project.
@@ -326,8 +362,8 @@ broker port.
    docker run -d --name heurchain-restore-drill -p 127.0.0.1:6390:6379 \
      --user "$(id -u):$(id -g)" -v "$DRILL/redis-data:/data" redis:7.4-alpine \
      redis-server --appendonly yes --appendfsync everysec
-   RD="docker exec heurchain-restore-drill redis-cli"
-   $RD INFO persistence | grep -E '^(loading|aof_enabled|aof_last_write_status):'
+   drill_redis() { docker exec heurchain-restore-drill redis-cli "$@"; }
+   drill_redis INFO persistence | grep -E '^(loading|aof_enabled|aof_last_write_status):'
    ```
 
    Expect `loading:0`, `aof_enabled:1` and `aof_last_write_status:ok`.
@@ -339,7 +375,7 @@ broker port.
    would lose the data the same way.
 
 3. Check each store, then check them against each other.
-   - **Redis:** run the three count commands with `$RD` instead of `redis-cli`. Each
+   - **Redis:** run the three count commands with `drill_redis` instead of `redis-cli`. Each
      count must equal the one you recorded.
    - **SQLite:** expect `ok`, no foreign-key rows, schema version `14` for
      0.6.9-oss.1 and the tenants you expect:
@@ -351,17 +387,17 @@ broker port.
 
    - **Across them:** every tenant ID with Redis records must have a row in
      `tenants`. List the IDs in Redis with
-     `$RD --scan --pattern 'tenant:*' | cut -d: -f2 | sort -u`. A tenant in Redis
+     `drill_redis --scan --pattern 'tenant:*' | cut -d: -f2 | sort -u`. A tenant in Redis
      with no SQLite row means the two files are from different times. Take a new
      backup with all writers stopped.
 
 4. Check the recorded IDs. Replace `$ID` with each one in turn.
-   - **Active:** `$RD SISMEMBER "tenant:$TENANT:vecs" $ID` returns `1`, and
-     `$RD HGET "tenant:$TENANT:vec:$ID" text` returns the text you stored.
-   - **Archived:** `$RD EXISTS "tenant:$TENANT:vault:$ID"` returns `1`. The ID must
+   - **Active:** `drill_redis SISMEMBER "tenant:$TENANT:vecs" $ID` returns `1`, and
+     `drill_redis HGET "tenant:$TENANT:vec:$ID" text` returns the text you stored.
+   - **Archived:** `drill_redis EXISTS "tenant:$TENANT:vault:$ID"` returns `1`. The ID must
      be absent from the active set (`SISMEMBER` returns `0`) and have no
      `tenant:$TENANT:vec:$ID` hash.
-   - **Forgotten:** `$RD GET "tenant:$TENANT:memory:forgotten:$ID"` returns a
+   - **Forgotten:** `drill_redis GET "tenant:$TENANT:memory:forgotten:$ID"` returns a
      tombstone that holds only the ID, revision and time. `SISMEMBER` returns `0`,
      and `EXISTS` returns `0` for `tenant:$TENANT:vec:$ID`, `tenant:$TENANT:vault:$ID`
      and `tenant:$TENANT:memory:versions:$ID`.
