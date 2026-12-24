@@ -1332,9 +1332,38 @@ func (s *Server) handleVaultImport(w http.ResponseWriter, r *http.Request) {
 	s.importVault(w, r, s.restoreVaultRecord)
 }
 
+// Compare the same body as vaultRecordText, including the legacy metadata
+// fallback. Use one check before embedding and again inside the atomic write.
+// 0 continues the restore (including membership repair), 1 skips a replay,
+// and 2 skips a conflicting body even if set membership was lost.
+const vaultImportCheckLua = `
+local function checkImport(key, members, id, body)
+  local member = redis.call('SISMEMBER', members, id)
+  if redis.call('EXISTS', key) == 0 then return member end
+  local text = redis.call('HGET', key, 'text') or ''
+  if text == '' then
+    local ok, meta = pcall(cjson.decode, redis.call('HGET', key, 'metadata') or '{}')
+    if ok and type(meta) == 'table' and type(meta.text) == 'string' then text = meta.text end
+  end
+  if text ~= body then return 2 end
+  return member
+end
+`
+
+var checkVaultImport = redis.NewScript(vaultImportCheckLua + `
+if redis.call('EXISTS', KEYS[3]) == 1 then return -1 end
+return checkImport(KEYS[1], KEYS[2], ARGV[1], ARGV[2])`)
+
+type vaultImportSkip struct{ conflict bool }
+
+func (*vaultImportSkip) Error() string { return "vault import skipped active record" }
+
+const maxVaultConflictIDs = 100
+
 // Resolve a lost reply only when the exact submitted revision has a
 // completion marker and is still visible in a consistent tier.
 func (s *Server) restoreVaultRecord(ctx context.Context, tenantID string, sv storedVector) (error, error) {
+	sv.protectActive = true
 	storeErr, indexErr := s.storeWithIndexes(ctx, tenantID, sv)
 	if storeErr == nil {
 		return nil, indexErr
@@ -1707,6 +1736,18 @@ func (s *Server) importVault(w http.ResponseWriter, r *http.Request, store func(
 	}
 
 	var imported, stored, indexed, indexFailed, skipped, repaired, failed, unconfirmed int
+	conflicted := 0
+	conflictIDs := []string{}
+	skipActive := func(id string, conflict bool) {
+		skipped++
+		if !conflict {
+			return
+		}
+		conflicted++
+		if len(conflictIDs) < maxVaultConflictIDs {
+			conflictIDs = append(conflictIDs, id)
+		}
+	}
 	for _, f := range zr.File {
 		if ctx.Err() != nil {
 			break
@@ -1734,18 +1775,23 @@ func (s *Server) importVault(w http.ResponseWriter, r *http.Request, store func(
 			continue
 		}
 
-		// Skip records already present in active working memory. A record whose
-		// membership is missing but whose hash remains is not skipped: the
-		// store path repairs membership and queues projection, and the receipt
-		// reports Changed=false so it is counted as skipped/repaired rather than
-		// a new import. This preserves the #24 replay/receipt behavior.
-		exists, err := s.rdb.SIsMember(ctx, vecSetKey(tenantID), rec.ID).Result()
+		outcome, err := checkVaultImport.Run(ctx, s.rdb, []string{
+			vecKey(tenantID, rec.ID), vecSetKey(tenantID), memoryTombstoneKey(tenantID, rec.ID),
+		}, rec.ID, rec.Text).Int()
 		if err != nil {
 			log.Printf("vault import duplicate check failed tenant=%s id=%s: %v", tenantID, rec.ID, err)
 			failed++
 			continue
 		}
-		if exists {
+		if outcome < 0 { // Forgotten IDs cannot be restored.
+			failed++
+			continue
+		}
+		if outcome == 2 {
+			skipActive(rec.ID, true)
+			continue
+		}
+		if outcome == 1 {
 			// A retry after an index outage must retry the projection even
 			// though the record is already active. This repairs without
 			// rewriting the record, adding history, or charging again.
@@ -1864,6 +1910,11 @@ func (s *Server) importVault(w http.ResponseWriter, r *http.Request, store func(
 		}
 		storeErr, indexErr := store(ctx, tenantID, sv)
 		if storeErr != nil {
+			var skip *vaultImportSkip
+			if errors.As(storeErr, &skip) {
+				skipActive(rec.ID, skip.conflict)
+				continue
+			}
 			log.Printf("vault import storeVec error tenant=%s id=%s: %v", tenantID, rec.ID, storeErr)
 			var uncertain *memoryWriteUnconfirmed
 			switch {
@@ -1922,6 +1973,11 @@ func (s *Server) importVault(w http.ResponseWriter, r *http.Request, store func(
 		"failed":        failed,
 		"limit_reached": false,
 	}
+	resp["conflicted"] = conflicted
+	resp["conflicted_ids"] = conflictIDs
+	if conflicted > len(conflictIDs) {
+		resp["conflicted_ids_truncated"] = true
+	}
 	if unconfirmed > 0 {
 		resp["unconfirmed"] = unconfirmed
 	}
@@ -1932,6 +1988,7 @@ func (s *Server) importVault(w http.ResponseWriter, r *http.Request, store func(
 	}
 	details := fmt.Sprintf("admin basic auth; imported=%d skipped=%d failed=%d unconfirmed=%d",
 		imported, skipped, failed, unconfirmed)
+	details += fmt.Sprintf("; conflicted=%d", conflicted)
 	details += fmt.Sprintf("; stored=%d indexed=%d index_failed=%d repaired=%d",
 		stored, indexed, indexFailed, repaired)
 	if interruption != "" {
