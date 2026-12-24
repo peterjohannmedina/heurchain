@@ -115,6 +115,9 @@ initial self-hosted broker is `v0.6.1`. npm packages use `npm-v*` tags.
 - Removing an agent's usage events preserves audit history and records the removal.
 - Cooperative query visibility uses the stored agent ID when explicit author provenance is absent.
 - Session recall lists active sessions, and linked writes keep replay available for the session TTL.
+- MCP `tools/list` no longer advertises `"required": null` for `heurchain_space_list`; a tool
+  without required arguments omits the member, which strict MCP clients and JSON Schema
+  validators reject when it is `null`.
 - `POST /admin/tenants` (and `heurchain tenant`) stores the tenant and its first API key in one
   transaction. A failed key write no longer leaves an active tenant with no usable key.
 
