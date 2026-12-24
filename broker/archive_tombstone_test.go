@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"testing"
 	"time"
 
@@ -167,7 +168,7 @@ func (h *forgetBeforeMove) ProcessPipelineHook(next redis.ProcessPipelineHook) r
 }
 func (h *forgetBeforeMove) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
-		if name := cmd.Name(); (name == "evalsha" || name == "eval") && h.arm != nil {
+		if args := cmd.Args(); cmd.Name() == "evalsha" && len(args) > 1 && args[1] == bm25MoveScript.Hash() && h.arm != nil {
 			arm := h.arm
 			h.arm = nil
 			arm()
@@ -183,9 +184,8 @@ func TestPromoteLosesToForgetBeforeTheMove(t *testing.T) {
 	f.store(t, "race", "payload", "codex", nil, 1)
 	before := f.s.rdb.HGetAll(ctx, vecKey("t1", "race")).Val()
 	f.s.rdb.AddHook(&forgetBeforeMove{arm: func() { seedForgetTombstone(t, f, "race") }})
-	moved, _, err := promoteSingleDoc(ctx, f.s.rdb, "t1", "race")
-	if moved || err == nil {
-		t.Errorf("promote = %v, %v; want an error and no move", moved, err)
+	if code, out := promoteCall(t, f, "race"); code != http.StatusNotFound || out["error"] != "memory not found" {
+		t.Errorf("REST %d %v, want 404 memory not found", code, out)
 	}
 	assertNotArchived(t, f, "race", before)
 }

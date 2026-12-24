@@ -95,6 +95,8 @@ initial self-hosted broker is `v0.6.1`. npm packages use `npm-v*` tags.
   creation time, including one marked unknown; how undated records should decay or demote
   is not decided yet. Importing an unknown creation time over a stored record that already
   has a known one keeps the known time.
+- `POST /promote` returns 409 instead of 500 when a memory keeps changing during the request
+  (retry it) or when its creation time is unknown. The memory stays active in both cases.
 - Prebuilt multi-arch broker images (linux/amd64, linux/arm64) on
   `ghcr.io/peterjohannmedina/heurchain-broker`; `docker compose up -d` pulls them and builds
   only as a fallback. The Dockerfile cross-compiles instead of emulating.
