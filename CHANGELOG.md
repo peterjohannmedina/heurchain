@@ -115,6 +115,8 @@ initial self-hosted broker is `v0.6.1`. npm packages use `npm-v*` tags.
 - Removing an agent's usage events preserves audit history and records the removal.
 - Cooperative query visibility uses the stored agent ID when explicit author provenance is absent.
 - Session recall lists active sessions, and linked writes keep replay available for the session TTL.
+- `POST /admin/tenants` (and `heurchain tenant`) stores the tenant and its first API key in one
+  transaction. A failed key write no longer leaves an active tenant with no usable key.
 
 ## [0.6.1-oss.1] - 2026-11-10
 
