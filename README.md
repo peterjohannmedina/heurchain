@@ -74,8 +74,8 @@ Behind the broker sit four services, all on your machine:
 | Service | Holds | Needed? |
 |---|---|---|
 | **Redis** | The memory records themselves (text, tags, agent, session, timestamps), the BM25 keyword index, sessions and the vault | Yes. It is the source of truth. |
-| **Embedder** | Turns text into vectors. Ollama with `nomic-embed-text` by default, or any OpenAI-compatible endpoint (OpenAI, TEI, vLLM, LM Studio) | Yes. `/store` returns 503 without it. |
-| **Qdrant** | Dense vectors for search by meaning | Strongly recommended. Without it, stores succeed with an "indexing incomplete" warning and search falls back to keywords only. |
+| **Embedder** | Turns text into vectors. Ollama with `nomic-embed-text` by default, or any OpenAI-compatible endpoint (OpenAI, TEI, vLLM, LM Studio) | Required for text-only writes. [Lexical-only search](docs/install.md#troubleshooting-lexical-only-search-and-embedding-failures) skips it. |
+| **Qdrant** | Dense vectors for search by meaning | Strongly recommended. If Qdrant fails after embedding succeeds, hybrid search can still return keyword matches. |
 | **SQLite** (a file) | Tenants, API keys, audit log and usage counts. The schema is created on first start. | Yes, built into the broker. |
 
 ### Store and recall
@@ -85,7 +85,7 @@ Behind the broker sit four services, all on your machine:
 - **Store.** The broker checks the key and tenant, embeds the text, writes the memory record
   to Redis, then indexes it twice: BM25 terms in Redis and a vector point in Qdrant. The
   write is recorded in the audit log.
-- **Recall.** The query is embedded (repeat queries hit a cache), and both indexes return
+- **Recall.** By default, the broker embeds the query and asks both indexes for
   candidates. Reciprocal rank fusion (RRF) merges the two rankings, so a memory that matches
   on exact words *and* on meaning rises to the top. Agent, tag and date filters apply, and
   the response includes the scores and a `retrieval` block that says what each stage did.
