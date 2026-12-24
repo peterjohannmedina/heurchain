@@ -4,14 +4,15 @@
 #
 # broker-image.yml and npm-publish.yml call this workflow and publish only if it
 # passes.
+#
+# It runs on every pull request, with no path filter: a required check that is
+# filtered out never reports, and the pull request waits for it forever. The job
+# name is unique because broker-image.yml has a job called "go" that is skipped
+# on pull requests, and GitHub accepts a skipped check as a pass.
 name: broker go checks
 
 on:
   pull_request:
-    paths:
-      - "broker/**"
-      - "CHANGELOG.md" # read by TestChangelogDocumentsCurrentVersion
-      - ".github/workflows/broker-go.yml"
   push:
     branches: [master]
     paths:
@@ -32,6 +33,7 @@ concurrency:
 
 jobs:
   go:
+    name: broker gofmt, vet and race tests
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
