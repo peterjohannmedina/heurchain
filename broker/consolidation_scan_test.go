@@ -745,6 +745,18 @@ func TestSweepContinuationWithoutRealRedis(t *testing.T) {
 			t.Fatalf("sweep = %d, %v; want completion withheld", n, err)
 		}
 	})
+	t.Run("unusable progress", func(t *testing.T) {
+		rdb, _ := setup(t)
+		key := sweepProgressKey("t1", sweepWorker)
+		rdb.Set(ctx, key, "not json", 0)
+		if n, err := consolidateTenant(ctx, rdb, "t1"); n != 4 || err != nil {
+			t.Fatalf("sweep over corrupt progress = %d, %v", n, err)
+		}
+		rdb.HSet(ctx, key, "field", "value")
+		if n, err := consolidateTenant(ctx, rdb, "t1"); n != 0 || err != nil {
+			t.Fatalf("sweep over progress of the wrong type = %d, %v", n, err)
+		}
+	})
 	t.Run("INFO denied", func(t *testing.T) {
 		rdb, h := setup(t)
 		h.runID, h.fail[2] = "", lost

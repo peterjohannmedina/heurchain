@@ -15,7 +15,8 @@ import (
 
 // errSweepIncomplete reports a threshold pass that ended with work left: its
 // context ended, Redis stopped answering, or a selected record could not be
-// archived. The count returned beside it is what this call did archive.
+// archived. The count beside it is what this call confirmed as archived: a move
+// Redis made just as the context ended may be missing from it.
 var errSweepIncomplete = errors.New("consolidation pass incomplete")
 
 func sweepIncomplete(cause error) error {
@@ -104,8 +105,8 @@ func resumeSweep(ctx context.Context, rdb *redis.Client, tenantID string, scope 
 	}
 	fresh.RunID = runID
 	raw, err := rdb.Get(ctx, sweepProgressKey(tenantID, scope)).Bytes()
-	if errors.Is(err, redis.Nil) {
-		return fresh, nil
+	if errors.Is(err, redis.Nil) || redis.HasErrorPrefix(err, "WRONGTYPE") {
+		return fresh, nil // saving replaces a key of any type
 	}
 	if err != nil {
 		return fresh, fmt.Errorf("read progress: %w", err)

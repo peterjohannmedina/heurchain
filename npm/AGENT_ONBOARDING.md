@@ -305,7 +305,7 @@ configured archive policy and dry-run setting. `flushed: true` reports a complet
 A large tenant can need several requests. With the threshold policy, a request that runs
 out of time returns 503 with `flushed: false` and `incomplete: true`, and the next one continues
 the same pass. The same reply reports a selected memory that could not be archived.
-`promoted` counts one request. Memories stored or changed after `pass_started_at` may
+`promoted` counts what one request confirmed. Memories stored or changed after `pass_started_at` may
 wait for the next pass.
 
 ### `GET /vault/export`
