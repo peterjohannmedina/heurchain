@@ -115,6 +115,9 @@ func resumeSweep(ctx context.Context, rdb *redis.Client, tenantID string, scope 
 	if json.Unmarshal(raw, &saved) != nil || saved.RunID != fresh.RunID || saved.Policy != fresh.Policy {
 		return fresh, nil
 	}
+	if saved.Started.After(fresh.Started) {
+		return fresh, nil // the clock was set back, so the age of this pass is unknown
+	}
 	return saved, nil
 }
 

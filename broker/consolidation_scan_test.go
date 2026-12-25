@@ -554,12 +554,15 @@ func TestFlushReportsIncompleteAndRetryFinishes(t *testing.T) {
 // Records the worker scored earlier may have gone cold since. A flush has to
 // score them itself before it can say the working set was flushed.
 func TestFlushDoesNotRelyOnOldScores(t *testing.T) {
-	for _, before := range []string{"worker pass", "old flush"} {
-		t.Run(before, func(t *testing.T) { testFlushAfterOldScores(t, before == "old flush") })
+	// The age of a flush left behind, or 0 for a pass left by the worker.
+	for name, age := range map[string]time.Duration{
+		"worker pass": 0, "old flush": 2 * flushMaxPassAge, "flush dated in the future": -flushMaxPassAge / 2,
+	} {
+		t.Run(name, func(t *testing.T) { testFlushAfterOldScores(t, age) })
 	}
 }
 
-func testFlushAfterOldScores(t *testing.T, oldFlush bool) {
+func testFlushAfterOldScores(t *testing.T, flushAge time.Duration) {
 	r := startTestRedis(t)
 	f := newRecallFixture(t)
 	auth, _ := f.s.rdb.Get(context.Background(), authCacheKey("test-key")).Result()
@@ -580,8 +583,8 @@ func testFlushAfterOldScores(t *testing.T, oldFlush bool) {
 	if reads, moved, err := recordReads(r.rdb, "t1").sweepPages(r.rdb, 4); err == nil || moved != 0 || len(reads) == 0 {
 		t.Fatalf("worker sweep: read %d, moved %d, %v", len(reads), moved, err)
 	}
-	if oldFlush {
-		// Turn the worker's progress into that of a flush begun long ago.
+	if flushAge != 0 {
+		// Turn the worker's progress into that of a flush of this age.
 		raw, err := r.rdb.Get(context.Background(), sweepProgressKey("t1", sweepWorker)).Bytes()
 		if err != nil {
 			t.Fatal(err)
@@ -590,7 +593,7 @@ func testFlushAfterOldScores(t *testing.T, oldFlush bool) {
 		if err := json.Unmarshal(raw, &pass); err != nil {
 			t.Fatal(err)
 		}
-		pass.Started = pass.Started.Add(-2 * flushMaxPassAge)
+		pass.Started = pass.Started.Add(-flushAge)
 		saveSweep(context.Background(), r.rdb, "t1", sweepFlush, pass)
 	}
 	setAccess("1")
