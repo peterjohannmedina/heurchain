@@ -687,6 +687,91 @@ func TestFlushAnswersBeforeServerTimeout(t *testing.T) {
 	}
 }
 
+// A store, import or forget for the same tenant can hold its write lock for
+// longer than a sweep may run. The flush has to answer while the connection is
+// still open, so this goes through a server with the configured write timeout.
+func TestFlushAnswersWhileTenantLockIsHeld(t *testing.T) {
+	r := startTestRedis(t)
+	f := newRecallFixture(t)
+	auth, _ := f.s.rdb.Get(context.Background(), authCacheKey("test-key")).Result()
+	r.rdb.Set(context.Background(), authCacheKey("test-key"), auth, time.Hour)
+	f.s.rdb = r.rdb
+	f.s.config.Server.Timeout = 3
+	useConsolidation(t, live)
+	ids := r.seedTenant("t1", 50)
+
+	srv := httptest.NewUnstartedServer(brokerRoutes(f.s))
+	srv.Config.WriteTimeout = time.Duration(f.s.config.Server.Timeout) * time.Second
+	srv.Start()
+	defer srv.Close()
+	flush := func() (int, map[string]any, error) {
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/vault/flush-working-memory", strings.NewReader(`{"tenant_id":"t1"}`))
+		req.Header.Set(f.s.config.Auth.APIKeyHeader, "test-key")
+		req.Header.Set(f.s.config.Auth.TenantHeader, "t1")
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			return 0, nil, err
+		}
+		defer resp.Body.Close()
+		var body map[string]any
+		return resp.StatusCode, body, json.NewDecoder(resp.Body).Decode(&body)
+	}
+
+	release := sync.OnceFunc(lockMemoryTenant("t1"))
+	defer release()
+	time.AfterFunc(5*time.Second, release) // a sweep that ignores its deadline still ends
+	code, body, err := flush()
+	if err != nil || code != http.StatusServiceUnavailable || body["incomplete"] != true || body["promoted"] != 0.0 {
+		t.Errorf("flush with the lock held answered %d %v, %v; want an incomplete reply", code, body, err)
+	}
+	release()
+	code, body, err = flush()
+	if err != nil || code != http.StatusOK || r.active("t1") != 0 || r.vaulted("t1", ids) != len(ids) {
+		t.Fatalf("retry answered %d %v, %v with %d records active", code, body, err, r.active("t1"))
+	}
+}
+
+// Both selectors give up on the lock when their time is over. Nothing was
+// tried, so nothing counts as a failed promotion.
+func TestSweepStopsWaitingForTenantLock(t *testing.T) {
+	ranked := func(c *ConsolidationConfig) { c.PromoteLive, c.DemoteFraction, c.DemoteFloor = true, 0.5, 1000 }
+	for _, tc := range []struct {
+		name       string
+		policy     func(*ConsolidationConfig)
+		moves      int
+		incomplete bool // the ranked selector reports a cut short sweep through ctx alone
+	}{{"threshold", live, 50, true}, {"ranked", ranked, 25, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := startTestRedis(t)
+			useConsolidation(t, tc.policy)
+			ids := r.seedTenant("t1", 50)
+			release := sync.OnceFunc(lockMemoryTenant("t1"))
+			defer release()
+			time.AfterFunc(5*time.Second, release)
+			failures := consolidationMetrics.promotionFailures.Load()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			defer cancel()
+			start := time.Now()
+			res, err := consolidateOne(ctx, r.rdb, "t1", sweepWorker)
+			if took := time.Since(start); took > 3*time.Second {
+				t.Errorf("sweep with a 500ms limit returned after %v", took)
+			}
+			if res.promoted != 0 || errors.Is(err, errSweepIncomplete) != tc.incomplete || r.active("t1") != len(ids) {
+				t.Errorf("sweep = %d, %v with %d of %d records active", res.promoted, err, r.active("t1"), len(ids))
+			}
+			if n := consolidationMetrics.promotionFailures.Load() - failures; n != 0 {
+				t.Errorf("%d failed promotions counted, none was tried", n)
+			}
+			release()
+			res, err = consolidateOne(context.Background(), r.rdb, "t1", sweepWorker)
+			if res.promoted != tc.moves || err != nil || r.vaulted("t1", ids) != tc.moves {
+				t.Fatalf("next sweep = %d, %v; want %d", res.promoted, err, tc.moves)
+			}
+		})
+	}
+}
+
 // scriptedSet serves SSCAN over a fixed page list and INFO with a chosen run
 // ID, so continuation is covered where no redis-server is installed.
 type scriptedSet struct {

@@ -105,6 +105,8 @@ jobs:
             TestFlushReportsIncompleteAndRetryFinishes
             TestFlushDoesNotRelyOnOldScores
             TestFlushAnswersBeforeServerTimeout
+            TestFlushAnswersWhileTenantLockIsHeld
+            TestSweepStopsWaitingForTenantLock
         run: |
           log="$RUNNER_TEMP/sweep-tests.log"
           go test -race -count=1 -v -run "^(${TESTS// /|})\$" . > "$log" 2>&1 || { cat "$log"; exit 1; }

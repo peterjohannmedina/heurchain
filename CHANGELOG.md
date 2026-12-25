@@ -72,6 +72,10 @@ initial self-hosted broker is `v0.6.1`. npm packages use `npm-v*` tags.
 - If Redis denies `INFO`, a threshold sweep that needs more than one page is always reported as
   incomplete, because a Redis restart during it cannot be ruled out. Allow `INFO` for the user the
   broker connects as.
+- A live consolidation sweep no longer waits past its time limit for another write to the same
+  tenant, such as a slow store. A `POST /vault/flush-working-memory` that runs out of time there
+  under the threshold policy answers 503 with `incomplete: true`. Before, the server's write
+  timeout could close the connection without a reply.
 - Known gap: `sweep_incomplete` does not count a sweep that ends before it has read its saved
   progress. That sweep is still logged, and a flush still answers 503, without `pass_started_at`.
 - `GET /admin/index/presence` is a read-only admin diagnostic that reports whether Qdrant
