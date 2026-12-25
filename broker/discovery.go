@@ -297,8 +297,9 @@ configured archive policy and dry-run setting. ` + "`flushed: true`" + ` reports
 ` + "`promoted`" + ` counts archived memories and is zero in dry-run mode.
 A large tenant can need several requests. With the threshold policy, a request that runs
 out of time returns 503 with ` + "`flushed: false`" + ` and ` + "`incomplete: true`" + `, and the next one continues
-the same pass. ` + "`promoted`" + ` counts one request. Memories stored or changed after
-` + "`pass_started_at`" + ` may wait for the next pass.
+the same pass. The same reply reports a selected memory that could not be archived.
+` + "`promoted`" + ` counts one request. Memories stored or changed after ` + "`pass_started_at`" + ` may
+wait for the next pass.
 
 ### ` + "`GET /vault/export`" + `
 

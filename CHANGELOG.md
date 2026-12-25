@@ -60,6 +60,15 @@ initial self-hosted broker is `v0.6.1`. npm packages use `npm-v*` tags.
 
 ## Unreleased
 
+- The threshold consolidation selector reads the tenant's own set of active memories instead of
+  scanning every key in Redis. In a large database its time limit used to expire first: the
+  sweep reported nothing, the next one started over, and some memories were never evaluated.
+  A sweep that runs out of time is now logged and counted as `sweep_incomplete` in
+  `GET /vault/stats`, and the next sweep continues it. After a broker restart the worker goes
+  on with the next tenant. `POST /vault/flush-working-memory` answers 503 with
+  `flushed: false` and `incomplete: true` when work remains, including a selected memory that
+  could not be archived; retry to continue. Both replies carry `pass_started_at`. A memory
+  hash that is missing from the tenant's active set is no longer archived.
 - `GET /admin/index/presence` is a read-only admin diagnostic that reports whether Qdrant
   returned a point under the expected owner for each eligible member of one tenant's active
   set. It observes at most 64 members, refuses ambiguous or changing evidence, and never

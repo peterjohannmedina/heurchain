@@ -768,3 +768,60 @@ func TestSweepContinuationWithoutRealRedis(t *testing.T) {
 		}
 	})
 }
+
+// The flush contract and the tenant order, covered without a redis-server.
+func TestFlushContractWithoutRealRedis(t *testing.T) {
+	f := newRecallFixture(t)
+	useConsolidation(t, live)
+	for _, id := range []string{"a", "b", "c"} {
+		seedColdRecord(t, f.s.rdb, id)
+	}
+	h := &scriptedSet{key: vecSetKey("t1"), runID: "one", pages: [][]string{{"a"}, {"b"}, {"c"}},
+		fail: map[uint64]error{1: errors.New("synthetic connection loss")}}
+	f.s.rdb.AddHook(h)
+	code, body := flushTenant(f.s, context.Background())
+	if code != http.StatusServiceUnavailable || body["flushed"] != false || body["incomplete"] != true ||
+		body["promoted"] != 1.0 || body["pass_started_at"] == nil || body["error"] == nil {
+		t.Fatalf("unfinished flush answered %d %v", code, body)
+	}
+	h.fail, h.scans = nil, nil
+	code, body = flushTenant(f.s, context.Background())
+	if code != http.StatusOK || body["flushed"] != true || body["promoted"] != 2.0 || !slices.Equal(h.scans, []uint64{1, 2}) {
+		t.Fatalf("retry answered %d %v over cursors %v", code, body, h.scans)
+	}
+}
+
+func TestTenantsAfterLast(t *testing.T) {
+	f := newRecallFixture(t)
+	ctx := context.Background()
+	for last, want := range map[string]string{"": "a b d", "a": "b d a", "b": "d a b", "c": "d a b", "d": "a b d", "z": "a b d"} {
+		f.s.rdb.Del(ctx, consolidationLastTenantKey)
+		if last != "" {
+			f.s.rdb.Set(ctx, consolidationLastTenantKey, last, 0)
+		}
+		if got := strings.Join(tenantsAfterLast(ctx, f.s.rdb, []string{"d", "a", "b"}), " "); got != want {
+			t.Errorf("after %q: %s, want %s", last, got, want)
+		}
+	}
+}
+
+// A worker that is shutting down must not walk the tenant pointer past tenants
+// it never tried.
+func TestCancelledRoundKeepsTenantPointer(t *testing.T) {
+	f := newRecallFixture(t)
+	useConsolidation(t, live)
+	for _, id := range []string{"t2", "t3"} {
+		if _, err := f.s.db.Exec(`INSERT INTO tenants (id, name, email) VALUES (?, ?, ?)`, id, id, id+"@example.test"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h := recordReads(f.s.rdb, "t1")
+	h.stopAt, h.stop = 1, cancel
+	seedColdRecord(t, f.s.rdb, "a")
+	runConsolidation(ctx, f.s.rdb, f.s.db)
+	if got := f.s.rdb.Get(context.Background(), consolidationLastTenantKey).Val(); got != "t1" {
+		t.Fatalf("tenant pointer = %q, want t1", got)
+	}
+}

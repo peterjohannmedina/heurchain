@@ -135,7 +135,8 @@ func saveSweep(ctx context.Context, rdb *redis.Client, tenantID string, scope sw
 }
 
 // finishSweep ends a pass whose cursor has come back to zero. It returns nil
-// only when that proves every active record was handled.
+// only when that means every active record was handled. Without a run ID it
+// cannot tell whether Redis restarted between two pages.
 func finishSweep(ctx context.Context, rdb *redis.Client, tenantID string, scope sweepScope, pass sweepProgress) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()

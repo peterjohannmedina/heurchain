@@ -24,7 +24,7 @@ type ConsolidationConfig struct {
 	DecayRates         map[string]float64
 
 	// PromoteLive arms the destructive half of consolidation. False = dry-run:
-	// log what would be vaulted, change nothing.
+	// log what would be vaulted, change no memory. Sweep progress is still saved.
 	PromoteLive bool
 
 	// DecayDefault is the decay rate for namespaces absent from DecayRates.
@@ -148,7 +148,8 @@ func activation(accessCount int, ageSeconds float64, namespace string) float64 {
 	return math.Log(float64(accessCount) * math.Pow(base, -d))
 }
 
-// consolidateTenant runs the worker's threshold pass for one tenant.
+// consolidateTenant is sweepThreshold in the worker's scope, returning only the
+// count. The worker itself goes through consolidateOne; tests use this form.
 func consolidateTenant(ctx context.Context, rdb *redis.Client, tenantID string) (int, error) {
 	res, err := sweepThreshold(ctx, rdb, tenantID, sweepWorker)
 	return res.promoted, err
