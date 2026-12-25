@@ -76,8 +76,8 @@ initial self-hosted broker is `v0.6.1`. npm packages use `npm-v*` tags.
   tenant, such as a slow store. A `POST /vault/flush-working-memory` that runs out of time there
   under the threshold policy answers 503 with `incomplete: true`. Before, the server's write
   timeout could close the connection without a reply.
-- Known gap: `sweep_incomplete` does not count a sweep that ends before it has read its saved
-  progress. That sweep is still logged, and a flush still answers 503, without `pass_started_at`.
+- `sweep_incomplete` also counts a sweep that ends before it has read its saved progress. A flush
+  that ends there answers 503 without `pass_started_at`, because the start of its pass is unknown.
 - `GET /admin/index/presence` is a read-only admin diagnostic that reports whether Qdrant
   returned a point under the expected owner for each eligible member of one tenant's active
   set. It observes at most 64 members, refuses ambiguous or changing evidence, and never

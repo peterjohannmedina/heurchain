@@ -196,6 +196,7 @@ func sweepThreshold(ctx context.Context, rdb *redis.Client, tenantID string, sco
 
 	pass, err := resumeSweep(ctx, rdb, tenantID, scope)
 	if err != nil {
+		consolidationMetrics.sweepIncomplete.Add(1)
 		return res, sweepIncomplete(err)
 	}
 	res.started = pass.Started

@@ -157,6 +157,7 @@ type readRecorder struct {
 	stopAt   int
 	stop     func()
 	failMove map[string]error
+	failGet  map[string]error
 }
 
 func (h *readRecorder) DialHook(next redis.DialHook) redis.DialHook { return next }
@@ -164,6 +165,12 @@ func (h *readRecorder) DialHook(next redis.DialHook) redis.DialHook { return nex
 func (h *readRecorder) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
 		args := cmd.Args()
+		if cmd.Name() == "get" {
+			if err := h.failGet[fmt.Sprint(args[1])]; err != nil {
+				cmd.SetErr(err)
+				return err
+			}
+		}
 		if cmd.Name() == "evalsha" && args[1] == bm25MoveScript.Hash() {
 			for id, err := range h.failMove {
 				if args[3] == vecKey(h.tenant, id) {
@@ -769,6 +776,61 @@ func TestSweepStopsWaitingForTenantLock(t *testing.T) {
 				t.Fatalf("next sweep = %d, %v; want %d", res.promoted, err, tc.moves)
 			}
 		})
+	}
+}
+
+// A sweep that ends before it knows where to continue is unfinished like any
+// other: counted once, and continued by the next one. Its reply gives no start
+// date, because the pass it could not read may have begun long ago.
+func TestSweepThatCannotReadProgressIsCounted(t *testing.T) {
+	r := startTestRedis(t)
+	f := newRecallFixture(t)
+	auth, _ := f.s.rdb.Get(context.Background(), authCacheKey("test-key")).Result()
+	r.rdb.Set(context.Background(), authCacheKey("test-key"), auth, time.Hour)
+	f.s.rdb = r.rdb
+	useConsolidation(t, live)
+	ids := r.seedTenant("t1", 1200)
+	count := consolidationMetrics.sweepIncomplete.Load()
+	counted := func(when string) {
+		t.Helper()
+		if n := consolidationMetrics.sweepIncomplete.Load() - count; n != 1 {
+			t.Errorf("%s: sweep_incomplete rose by %d, want 1", when, n)
+		}
+		count = consolidationMetrics.sweepIncomplete.Load()
+	}
+
+	h := recordReads(r.rdb, "t1")
+	ctx, cancel := context.WithCancel(context.Background())
+	h.stopAt, h.stop = 4, cancel
+	_, body := flushTenant(f.s, ctx)
+	h.stop = nil
+	began, left := body["pass_started_at"], r.active("t1")
+	if began == nil || left == 0 || left == len(ids) {
+		t.Fatalf("flush was not cut short part way: %v, %d active", body, left)
+	}
+	counted("cut short part way")
+
+	h.failGet = map[string]error{sweepProgressKey("t1", sweepFlush): errors.New("synthetic read failure")}
+	code, body := flushTenant(f.s, context.Background())
+	if at, ok := body["pass_started_at"]; code != http.StatusServiceUnavailable || body["incomplete"] != true || (ok && at != began) {
+		t.Errorf("flush answered %d %v; the pass began at %v", code, body, began)
+	}
+	counted("progress unreadable")
+	h.failGet = nil
+
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	if n, err := consolidateTenant(ended, r.rdb, "t1"); n != 0 || !errors.Is(err, errSweepIncomplete) {
+		t.Errorf("sweep without time = %d, %v", n, err)
+	}
+	counted("no time left")
+
+	code, body = flushTenant(f.s, context.Background())
+	if code != http.StatusOK || body["promoted"] != float64(left) || body["pass_started_at"] != began || r.active("t1") != 0 {
+		t.Fatalf("retry answered %d %v with %d records active", code, body, r.active("t1"))
+	}
+	if n := consolidationMetrics.sweepIncomplete.Load() - count; n != 0 {
+		t.Errorf("a finished sweep was counted as incomplete")
 	}
 }
 
