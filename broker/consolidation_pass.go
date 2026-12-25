@@ -13,9 +13,9 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// errSweepIncomplete reports a consolidation pass that ended with work left:
-// its context ended, Redis stopped answering, or a selected record could not
-// be archived. The count returned beside it is what this call did archive.
+// errSweepIncomplete reports a threshold pass that ended with work left: its
+// context ended, Redis stopped answering, or a selected record could not be
+// archived. The count returned beside it is what this call did archive.
 var errSweepIncomplete = errors.New("consolidation pass incomplete")
 
 func sweepIncomplete(cause error) error {
@@ -32,15 +32,20 @@ const (
 	sweepFlush  sweepScope = "flush"
 )
 
-// flushResumeWindow is how long after its last page an interrupted flush can
-// be continued by a retry. A later flush starts over.
-const flushResumeWindow = 15 * time.Minute
+// flushMaxPassAge is the oldest pass a flush reports as completed. One begun
+// earlier, by a flush nobody retried, says little about the working set now.
+const flushMaxPassAge = time.Hour
 
-func (s sweepScope) ttl() time.Duration {
-	if s == sweepFlush {
-		return flushResumeWindow
-	}
+// sweepProgressTTL outlives several worker intervals. It only clears up after
+// tenants that are no longer swept.
+func sweepProgressTTL() time.Duration {
 	return max(7*24*time.Hour, 4*consolidationCfg.Interval)
+}
+
+// sweepResult is what one call did, and when the pass it worked on began.
+type sweepResult struct {
+	promoted int
+	started  time.Time
 }
 
 // sweepProgress is where an unfinished pass over a tenant's active set
@@ -50,10 +55,11 @@ func (s sweepScope) ttl() time.Duration {
 // set with a new seed, and records scored under another policy have to be
 // scored again. RunID and Policy detect both.
 type sweepProgress struct {
-	RunID  string `json:"run_id"`
-	Policy string `json:"policy"`
-	Cursor uint64 `json:"cursor"`
-	Failed int    `json:"failed"` // selected records this pass could not archive
+	RunID   string    `json:"run_id"`
+	Policy  string    `json:"policy"`
+	Cursor  uint64    `json:"cursor"`
+	Started time.Time `json:"started"`
+	Failed  int       `json:"failed"` // selected records this pass could not archive
 }
 
 func sweepProgressKey(tenantID string, scope sweepScope) string {
@@ -83,9 +89,10 @@ func redisRunID(ctx context.Context, rdb *redis.Client) (string, error) {
 }
 
 // resumeSweep returns the tenant's saved progress, or a fresh pass when there
-// is none that is still valid.
+// is none that is still valid. The run ID is read before the first page, so
+// progress is never labelled with a process that did not produce its cursor.
 func resumeSweep(ctx context.Context, rdb *redis.Client, tenantID string, scope sweepScope) (sweepProgress, error) {
-	fresh := sweepProgress{Policy: sweepPolicy()}
+	fresh := sweepProgress{Policy: sweepPolicy(), Started: time.Now().UTC()}
 	runID, err := redisRunID(ctx, rdb)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -107,7 +114,6 @@ func resumeSweep(ctx context.Context, rdb *redis.Client, tenantID string, scope 
 	if json.Unmarshal(raw, &saved) != nil || saved.RunID != fresh.RunID || saved.Policy != fresh.Policy {
 		return fresh, nil
 	}
-	consolidationMetrics.sweepResumed.Add(1)
 	return saved, nil
 }
 
@@ -121,7 +127,7 @@ func saveSweep(ctx context.Context, rdb *redis.Client, tenantID string, scope sw
 	defer cancel()
 	raw, err := json.Marshal(pass)
 	if err == nil {
-		err = rdb.Set(ctx, sweepProgressKey(tenantID, scope), raw, scope.ttl()).Err()
+		err = rdb.Set(ctx, sweepProgressKey(tenantID, scope), raw, sweepProgressTTL()).Err()
 	}
 	if err != nil {
 		log.Printf("consolidation: save progress for tenant %s: %v", tenantID, err)
@@ -144,7 +150,9 @@ func finishSweep(ctx context.Context, rdb *redis.Client, tenantID string, scope 
 		restarted = runID != pass.RunID
 	}
 	if err := rdb.Del(ctx, sweepProgressKey(tenantID, scope)).Err(); err != nil {
-		log.Printf("consolidation: clear progress for tenant %s: %v", tenantID, err)
+		// The next pass may continue from the leftover cursor, so this one
+		// cannot be called finished.
+		return sweepIncomplete(fmt.Errorf("clear progress: %w", err))
 	}
 	if restarted {
 		return sweepIncomplete(errors.New("Redis restarted during the pass"))

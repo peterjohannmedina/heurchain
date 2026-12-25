@@ -295,8 +295,10 @@ A memory whose creation time is unknown returns 409 and stays active.
 Runs one consolidation pass across the tenant's active memories. It respects the
 configured archive policy and dry-run setting. ` + "`flushed: true`" + ` reports a completed pass.
 ` + "`promoted`" + ` counts archived memories and is zero in dry-run mode.
-A pass that ends early returns 503 with ` + "`flushed: false`" + `, ` + "`incomplete: true`" + ` and the number this
-request archived. With the threshold policy, a retry within 15 minutes continues that pass.
+A large tenant can need several requests. With the threshold policy, a request that runs
+out of time returns 503 with ` + "`flushed: false`" + ` and ` + "`incomplete: true`" + `, and the next one continues
+the same pass. ` + "`promoted`" + ` counts one request. Memories stored or changed after
+` + "`pass_started_at`" + ` may wait for the next pass.
 
 ### ` + "`GET /vault/export`" + `
 

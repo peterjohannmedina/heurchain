@@ -419,6 +419,23 @@ func TestWrongTypeKeyDoesNotBlockSweep(t *testing.T) {
 	}
 }
 
+// Active means a member of the tenant's vec set, as it does for retrieval and
+// for the ranked selector. The keyspace scan also archived hashes that had lost
+// their membership; the sweep no longer finds those.
+func TestSweepLeavesHashOutsideVecSet(t *testing.T) {
+	r := startTestRedis(t)
+	useConsolidation(t, live)
+	ids := r.seedTenant("big", 3)
+	ctx := context.Background()
+	r.rdb.SRem(ctx, vecSetKey("big"), ids[0])
+	if n, err := consolidateTenant(ctx, r.rdb, "big"); n != 2 || err != nil {
+		t.Fatalf("sweep = %d, %v; want 2", n, err)
+	}
+	if r.rdb.Exists(ctx, vecKey("big", ids[0])).Val() != 1 || r.vaulted("big", ids[:1]) != 0 {
+		t.Fatal("the hash outside the set was changed")
+	}
+}
+
 // Tenants whose IDs are prefixes of one another, or hold SCAN pattern
 // neighbours, keep separate records and separate progress.
 func TestSweepsStayInsideTheirTenant(t *testing.T) {
@@ -510,15 +527,7 @@ func TestFlushReportsIncompleteAndRetryFinishes(t *testing.T) {
 	useConsolidation(t, live)
 	ids := r.seedTenant("t1", 1200)
 
-	// An unfinished worker pass must not shorten the flush.
 	h := recordReads(r.rdb, "t1")
-	dryRun(consolidationCfg)
-	if _, _, err := h.sweepPages(r.rdb, 3); err == nil {
-		t.Fatal("worker sweep was not cut short")
-	}
-	live(consolidationCfg)
-
-	h.reset()
 	ctx, cancel := context.WithCancel(context.Background())
 	h.stopAt, h.stop = 4, cancel
 	code, body := flushTenant(f.s, ctx)
@@ -528,12 +537,66 @@ func TestFlushReportsIncompleteAndRetryFinishes(t *testing.T) {
 		t.Fatalf("flush was not cut short part way: %d active", left)
 	}
 	if code != http.StatusServiceUnavailable || body["flushed"] != false || body["incomplete"] != true ||
-		body["promoted"] != float64(len(ids)-left) {
+		body["promoted"] != float64(len(ids)-left) || body["pass_started_at"] == nil {
 		t.Fatalf("unfinished flush answered %d %v with %d records active", code, body, left)
 	}
+	began := body["pass_started_at"]
 	code, body = flushTenant(f.s, context.Background())
+	// The reply dates the pass, which began with the first request.
+	if body["pass_started_at"] != began {
+		t.Errorf("retry reports a pass begun at %v, want %v", body["pass_started_at"], began)
+	}
 	if code != http.StatusOK || body["flushed"] != true || body["promoted"] != float64(left) || r.active("t1") != 0 {
 		t.Fatalf("retry answered %d %v with %d records active, want %d promoted", code, body, r.active("t1"), left)
+	}
+}
+
+// Records the worker scored earlier may have gone cold since. A flush has to
+// score them itself before it can say the working set was flushed.
+func TestFlushDoesNotRelyOnOldScores(t *testing.T) {
+	for _, before := range []string{"worker pass", "old flush"} {
+		t.Run(before, func(t *testing.T) { testFlushAfterOldScores(t, before == "old flush") })
+	}
+}
+
+func testFlushAfterOldScores(t *testing.T, oldFlush bool) {
+	r := startTestRedis(t)
+	f := newRecallFixture(t)
+	auth, _ := f.s.rdb.Get(context.Background(), authCacheKey("test-key")).Result()
+	r.rdb.Set(context.Background(), authCacheKey("test-key"), auth, time.Hour)
+	f.s.rdb = r.rdb
+	useConsolidation(t, live)
+	ids := r.seedTenant("t1", 800)
+	setAccess := func(count string) {
+		pipe := r.rdb.Pipeline()
+		for _, id := range ids {
+			pipe.HSet(context.Background(), vecKey("t1", id), "access_count", count)
+		}
+		if _, err := pipe.Exec(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setAccess("1000000000")
+	if reads, moved, err := recordReads(r.rdb, "t1").sweepPages(r.rdb, 4); err == nil || moved != 0 || len(reads) == 0 {
+		t.Fatalf("worker sweep: read %d, moved %d, %v", len(reads), moved, err)
+	}
+	if oldFlush {
+		// Turn the worker's progress into that of a flush begun long ago.
+		raw, err := r.rdb.Get(context.Background(), sweepProgressKey("t1", sweepWorker)).Bytes()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var pass sweepProgress
+		if err := json.Unmarshal(raw, &pass); err != nil {
+			t.Fatal(err)
+		}
+		pass.Started = pass.Started.Add(-2 * flushMaxPassAge)
+		saveSweep(context.Background(), r.rdb, "t1", sweepFlush, pass)
+	}
+	setAccess("1")
+	code, body := flushTenant(f.s, context.Background())
+	if code != http.StatusOK || body["promoted"] != float64(len(ids)) || r.active("t1") != 0 {
+		t.Fatalf("flush answered %d %v with %d records still active", code, body, r.active("t1"))
 	}
 }
 
@@ -569,19 +632,39 @@ type scriptedSet struct {
 	runID string
 	scans []uint64
 	fail  map[uint64]error
+	// failRead fails the reads of the page at this cursor the way go-redis
+	// does without a connection: Exec returns the error, the commands do not.
+	failRead map[uint64]error
+	failDel  error
 }
 
 func (h *scriptedSet) DialHook(next redis.DialHook) redis.DialHook { return next }
 func (h *scriptedSet) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
-	return next
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		if len(h.scans) > 0 && cmds[0].Name() == "hmget" {
+			if err := h.failRead[h.scans[len(h.scans)-1]]; err != nil {
+				return err
+			}
+		}
+		return next(ctx, cmds)
+	}
 }
 func (h *scriptedSet) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
 		switch c := cmd.(type) {
 		case *redis.StringCmd:
+			if cmd.Name() == "info" && h.runID == "" {
+				cmd.SetErr(errors.New("NOPERM synthetic ACL"))
+				return cmd.Err()
+			}
 			if cmd.Name() == "info" {
 				c.SetVal("# Server\r\nredis_version:7.4.2\r\nrun_id:" + h.runID + "\r\n")
 				return nil
+			}
+		case *redis.IntCmd:
+			if cmd.Name() == "del" && h.failDel != nil {
+				cmd.SetErr(h.failDel)
+				return h.failDel
 			}
 		case *redis.ScanCmd:
 			if cmd.Name() == "sscan" && cmd.Args()[1] == h.key {
@@ -611,7 +694,7 @@ func TestSweepContinuationWithoutRealRedis(t *testing.T) {
 			seedColdRecord(t, f.s.rdb, id)
 		}
 		// "a" and "b" are returned twice, as SSCAN may do.
-		h := &scriptedSet{key: vecSetKey("t1"), runID: "one", fail: map[uint64]error{},
+		h := &scriptedSet{key: vecSetKey("t1"), runID: "one", fail: map[uint64]error{}, failRead: map[uint64]error{},
 			pages: [][]string{{"a", "a"}, {"b"}, {"c", "a", "b"}, {"d"}}}
 		f.s.rdb.AddHook(h)
 		return f.s.rdb, h
@@ -639,6 +722,39 @@ func TestSweepContinuationWithoutRealRedis(t *testing.T) {
 		h.scans = nil
 		if n, err := consolidateTenant(ctx, rdb, "t1"); n != 0 || err != nil || !slices.Equal(h.scans, []uint64{0, 1, 2, 3}) {
 			t.Fatalf("next pass = %d, %v over cursors %v", n, err, h.scans)
+		}
+	})
+	t.Run("page read without a connection", func(t *testing.T) {
+		rdb, h := setup(t)
+		h.failRead[1] = lost
+		if n, err := consolidateTenant(ctx, rdb, "t1"); n != 1 || !errors.Is(err, lost) {
+			t.Fatalf("sweep = %d, %v; want the unread page reported", n, err)
+		}
+		delete(h.failRead, 1)
+		h.scans = nil
+		if n, err := consolidateTenant(ctx, rdb, "t1"); n != 3 || err != nil || !slices.Equal(h.scans, []uint64{1, 2, 3}) {
+			t.Fatalf("continued sweep = %d, %v over cursors %v", n, err, h.scans)
+		}
+	})
+	t.Run("progress that cannot be cleared", func(t *testing.T) {
+		// The next pass would continue from the leftover cursor and could
+		// report completion after reading only the last page.
+		rdb, h := setup(t)
+		h.failDel = lost
+		if n, err := consolidateTenant(ctx, rdb, "t1"); n != 4 || !errors.Is(err, lost) {
+			t.Fatalf("sweep = %d, %v; want completion withheld", n, err)
+		}
+	})
+	t.Run("INFO denied", func(t *testing.T) {
+		rdb, h := setup(t)
+		h.runID, h.fail[2] = "", lost
+		if n, err := consolidateTenant(ctx, rdb, "t1"); n != 2 || !errors.Is(err, lost) || !strings.Contains(err.Error(), "progress not kept") {
+			t.Fatalf("cut short sweep = %d, %v", n, err)
+		}
+		delete(h.fail, 2)
+		h.scans = nil
+		if n, err := consolidateTenant(ctx, rdb, "t1"); n != 2 || err != nil || !slices.Equal(h.scans, []uint64{0, 1, 2, 3}) {
+			t.Fatalf("next sweep = %d, %v over cursors %v", n, err, h.scans)
 		}
 	})
 	t.Run("new Redis process", func(t *testing.T) {

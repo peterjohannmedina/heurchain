@@ -8,7 +8,6 @@ import "sync/atomic"
 // the broker release/health identity.
 var consolidationMetrics struct {
 	sweepIncomplete       atomic.Uint64
-	sweepResumed          atomic.Uint64
 	rankScanned           atomic.Uint64
 	rankIncomplete        atomic.Uint64
 	rankFloorHeld         atomic.Uint64
@@ -25,7 +24,6 @@ var consolidationMetrics struct {
 func consolidationMetricsSnapshot() map[string]uint64 {
 	return map[string]uint64{
 		"sweep_incomplete":        consolidationMetrics.sweepIncomplete.Load(),
-		"sweep_resumed":           consolidationMetrics.sweepResumed.Load(),
 		"rank_scanned":            consolidationMetrics.rankScanned.Load(),
 		"rank_incomplete":         consolidationMetrics.rankIncomplete.Load(),
 		"rank_floor_held":         consolidationMetrics.rankFloorHeld.Load(),

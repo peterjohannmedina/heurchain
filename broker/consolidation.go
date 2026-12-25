@@ -150,7 +150,8 @@ func activation(accessCount int, ageSeconds float64, namespace string) float64 {
 
 // consolidateTenant runs the worker's threshold pass for one tenant.
 func consolidateTenant(ctx context.Context, rdb *redis.Client, tenantID string) (int, error) {
-	return sweepThreshold(ctx, rdb, tenantID, sweepWorker)
+	res, err := sweepThreshold(ctx, rdb, tenantID, sweepWorker)
+	return res.promoted, err
 }
 
 // thresholdFields are the stored fields the threshold selector reads: the ones
@@ -173,7 +174,8 @@ var thresholdFields = []string{"created_at", "created_at_state", "access_count",
 // recoverable-but-rankable behavior is needed, the vault must be wired
 // into the retrieval pool explicitly as a low-prior pool fused via RRF.
 //
-// It pages through the tenant's own vec set, as scanActivations does. A
+// It pages through the tenant's own vec set, as scanActivations does. A hash
+// that is not a member of that set is not an active record and is left alone. A
 // keyspace SCAN costs O(every tenant's keys), so in a large database the
 // deadline expired before the scan reached some of this tenant's records, and
 // starting over each time meant it never did.
@@ -181,31 +183,37 @@ var thresholdFields = []string{"created_at", "created_at_state", "access_count",
 // The deadline bounds one call, not the pass. A call that is cut short returns
 // errSweepIncomplete, and the next one in the same scope continues from the
 // last page that was fully handled. A page is repeated rather than skipped
-// when in doubt, which is safe: a moved record has left the set, and a record
-// that stayed is scored again.
+// when in doubt, and SSCAN may return a member twice. Both are safe: a moved
+// record is not moved again, and a record that stayed is scored again.
 //
-// Returns the number of documents this call promoted. A nil error means the
-// pass handled every record that was active throughout it.
-func sweepThreshold(ctx context.Context, rdb *redis.Client, tenantID string, scope sweepScope) (int, error) {
+// A nil error means the pass handled every record that was active from
+// res.started until now.
+func sweepThreshold(ctx context.Context, rdb *redis.Client, tenantID string, scope sweepScope) (res sweepResult, err error) {
 	asOf := time.Now()
-	promoted := 0
 	const scanCount = int64(100)
 
 	pass, err := resumeSweep(ctx, rdb, tenantID, scope)
 	if err != nil {
-		return 0, sweepIncomplete(err)
+		return res, sweepIncomplete(err)
 	}
-	// SSCAN may return a member more than once.
-	seen := seenIDs{}
+	res.started = pass.Started
+	defer func() {
+		if errors.Is(err, errSweepIncomplete) {
+			consolidationMetrics.sweepIncomplete.Add(1)
+			if pass.RunID == "" {
+				err = fmt.Errorf("%w (progress not kept because Redis INFO is unavailable; the next pass starts over)", err)
+			}
+		}
+	}()
 
 	for {
 		if err := ctx.Err(); err != nil {
-			return promoted, sweepIncomplete(err)
+			return res, sweepIncomplete(err)
 		}
 
 		ids, next, err := rdb.SScan(ctx, vecSetKey(tenantID), pass.Cursor, "", scanCount).Result()
 		if err != nil {
-			return promoted, sweepIncomplete(fmt.Errorf("scan tenant %s: %w", tenantID, err))
+			return res, sweepIncomplete(fmt.Errorf("scan tenant %s: %w", tenantID, err))
 		}
 
 		// Pipeline the reads for this page — one round-trip instead of N.
@@ -214,20 +222,18 @@ func sweepThreshold(ctx context.Context, rdb *redis.Client, tenantID string, sco
 		for i, id := range ids {
 			cmds[i] = pipe.HMGet(ctx, vecKey(tenantID, id), thresholdFields...)
 		}
-		_, _ = pipe.Exec(ctx)
-		for _, cmd := range cmds {
-			// A key of another type is not a record and never will be, so it
-			// must not hold the pass here. Any other error means the page was
-			// not read.
-			if err := cmd.Err(); err != nil && !redis.HasErrorPrefix(err, "WRONGTYPE") {
-				return promoted, sweepIncomplete(fmt.Errorf("read tenant %s: %w", tenantID, err))
-			}
+		// A key of another type is not a record and never will be, so it must
+		// not hold the pass here. Any other error means the page was not read.
+		// Exec alone reports a pipeline that never got a connection.
+		_, readErr := pipe.Exec(ctx)
+		for i := 0; i < len(cmds) && (readErr == nil || redis.HasErrorPrefix(readErr, "WRONGTYPE")); i++ {
+			readErr = cmds[i].Err()
+		}
+		if readErr != nil && !redis.HasErrorPrefix(readErr, "WRONGTYPE") {
+			return res, sweepIncomplete(fmt.Errorf("read tenant %s: %w", tenantID, readErr))
 		}
 
 		for i, docID := range ids {
-			if !seen.add(docID) {
-				continue
-			}
 			key := vecKey(tenantID, docID)
 			if err := cmds[i].Err(); err != nil {
 				log.Printf("consolidation: skipped %s: %v", key, err)
@@ -277,14 +283,14 @@ func sweepThreshold(ctx context.Context, rdb *redis.Client, tenantID string, sco
 				}
 
 				if err := ctx.Err(); err != nil {
-					return promoted, sweepIncomplete(err)
+					return res, sweepIncomplete(err)
 				}
 				selected := activationFields(data)
 				moved, err := vaultSelectedDoc(ctx, rdb, tenantID, docID, 0, &selected)
 				if err != nil {
 					log.Printf("consolidation: promotion failed %s: %v", key, err)
 					if ctx.Err() != nil {
-						return promoted, sweepIncomplete(ctx.Err())
+						return res, sweepIncomplete(ctx.Err())
 					}
 					// Carry on, so one record that cannot be moved does not
 					// hold back the rest. The pass will not report completion.
@@ -296,12 +302,12 @@ func sweepThreshold(ctx context.Context, rdb *redis.Client, tenantID string, sco
 					continue
 				}
 				log.Printf("consolidation: promoted doc %s for tenant %s (A_i=%.4f)", docID, tenantID, ai)
-				promoted++
+				res.promoted++
 			}
 		}
 
 		if next == 0 {
-			return promoted, finishSweep(ctx, rdb, tenantID, scope, pass)
+			return res, finishSweep(ctx, rdb, tenantID, scope, pass)
 		}
 		pass.Cursor = next
 		saveSweep(ctx, rdb, tenantID, scope, pass)
@@ -358,8 +364,9 @@ func runConsolidation(ctx context.Context, rdb *redis.Client, db *sql.DB) {
 			timeout = 60 * time.Second
 		}
 		tCtx, cancel := context.WithTimeout(ctx, timeout)
-		n, err := consolidateOne(tCtx, rdb, tenantID, sweepWorker)
+		res, err := consolidateOne(tCtx, rdb, tenantID, sweepWorker)
 		cancel()
+		n := res.promoted
 		if errors.Is(err, errSweepIncomplete) {
 			log.Printf("consolidation: tenant %s promoted %d documents, work remains: %v", tenantID, n, err)
 		} else if err != nil {
@@ -382,23 +389,13 @@ func runConsolidation(ctx context.Context, rdb *redis.Client, db *sql.DB) {
 // configured: it vaulted every document below promotion_threshold, a value
 // which the rank-cut configuration never consults. The two paths now agree, and
 // under an absolute configuration this is still the threshold selector.
-//
-// It returns errSweepIncomplete whenever the pass was cut short.
-func consolidateOne(ctx context.Context, rdb *redis.Client, tenantID string, scope sweepScope) (n int, err error) {
+func consolidateOne(ctx context.Context, rdb *redis.Client, tenantID string, scope sweepScope) (sweepResult, error) {
 	if consolidationCfg.DemoteFraction > 0 {
-		n, err = consolidateTenantRanked(ctx, rdb, tenantID)
-		if err == nil && ctx.Err() != nil {
-			// The ranked selector reports a pass its context ended as a
-			// partial count with a nil error.
-			err = sweepIncomplete(ctx.Err())
-		}
-	} else {
-		n, err = sweepThreshold(ctx, rdb, tenantID, scope)
+		started := time.Now().UTC()
+		n, err := consolidateTenantRanked(ctx, rdb, tenantID)
+		return sweepResult{promoted: n, started: started}, err
 	}
-	if errors.Is(err, errSweepIncomplete) {
-		consolidationMetrics.sweepIncomplete.Add(1)
-	}
-	return n, err
+	return sweepThreshold(ctx, rdb, tenantID, scope)
 }
 
 // RunConsolidationWorker starts a goroutine that runs consolidateTenant
