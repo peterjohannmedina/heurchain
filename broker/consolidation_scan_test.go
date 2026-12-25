@@ -639,6 +639,7 @@ type scriptedSet struct {
 	// does without a connection: Exec returns the error, the commands do not.
 	failRead map[uint64]error
 	failDel  error
+	onMove   func() // runs before each archive move reaches Redis
 }
 
 func (h *scriptedSet) DialHook(next redis.DialHook) redis.DialHook { return next }
@@ -654,6 +655,13 @@ func (h *scriptedSet) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.
 }
 func (h *scriptedSet) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
+		if h.onMove != nil && cmd.Name() == "evalsha" && cmd.Args()[1] == bm25MoveScript.Hash() {
+			h.onMove()
+			if err := ctx.Err(); err != nil {
+				cmd.SetErr(err)
+				return err
+			}
+		}
 		switch c := cmd.(type) {
 		case *redis.StringCmd:
 			if cmd.Name() == "info" && h.runID == "" {
@@ -746,6 +754,34 @@ func TestSweepContinuationWithoutRealRedis(t *testing.T) {
 		h.failDel = lost
 		if n, err := consolidateTenant(ctx, rdb, "t1"); n != 4 || !errors.Is(err, lost) {
 			t.Fatalf("sweep = %d, %v; want completion withheld", n, err)
+		}
+	})
+	t.Run("time runs out during a move", func(t *testing.T) {
+		// The record was not archived, and it is not a failed one either. Its
+		// page is done again and the pass can still complete.
+		rdb, h := setup(t)
+		short, cancel := context.WithCancel(ctx)
+		defer cancel()
+		moves := 0
+		h.onMove = func() {
+			if moves++; moves == 3 { // "a", its duplicate, then "b" on page 1
+				cancel()
+			}
+		}
+		if n, err := consolidateTenant(short, rdb, "t1"); n != 1 || !errors.Is(err, context.Canceled) {
+			t.Fatalf("cut short sweep = %d, %v", n, err)
+		}
+		h.scans = nil
+		if n, err := consolidateTenant(ctx, rdb, "t1"); n != 3 || err != nil || !slices.Equal(h.scans, []uint64{1, 2, 3}) {
+			t.Fatalf("continued sweep = %d, %v over cursors %v", n, err, h.scans)
+		}
+	})
+	t.Run("wrong type last on its page", func(t *testing.T) {
+		rdb, h := setup(t)
+		rdb.Set(ctx, vecKey("t1", "bad"), "not a hash", 0)
+		h.pages[1] = []string{"b", "bad"}
+		if n, err := consolidateTenant(ctx, rdb, "t1"); n != 4 || err != nil {
+			t.Fatalf("sweep = %d, %v; want every record archived", n, err)
 		}
 	})
 	t.Run("unusable progress", func(t *testing.T) {
