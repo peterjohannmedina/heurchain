@@ -8,6 +8,7 @@ import (
 	"hash/fnv"
 	"log"
 
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -169,40 +170,73 @@ func eligibleRecallIDs(ctx context.Context, rdb *redis.Client, tenant string, id
 	return out, nil
 }
 
+// recallPointUUID is ensureUUID without the string round trip. It returns the
+// value whose String() ensureUUID stores, so two IDs share a Qdrant point
+// exactly when their values are equal.
+func recallPointUUID(id string) uuid.UUID {
+	if parsed, err := uuid.Parse(id); err == nil {
+		return parsed
+	}
+	return uuid.NewSHA1(uuid.NameSpaceURL, []byte(id))
+}
+
 // resolveRecallHits also supports old points without source_id. The reverse
 // mapping is built from this tenant's active IDs, never from another tenant or
 // the vault. Ambiguous aliases fail closed until reindexed with source_id.
+//
+// active and eligible are the tenant's whole corpus, so they are only scanned
+// and every map here is sized by the hits. active is read only when a hit
+// lacks source_id.
 func resolveRecallHits(hits []QdrantSearchResult, active, eligible []string) ([]QdrantSearchResult, int) {
-	aliases := make(map[string]string, len(active))
-	allowed := make(map[string]bool, len(eligible))
-	for _, id := range eligible {
-		allowed[id] = true
+	points := make([]uuid.UUID, len(hits))
+	sources := make([]string, len(hits))
+	legacy := map[uuid.UUID]bool{}
+	for i, hit := range hits {
+		points[i] = recallPointUUID(hit.ID)
+		sources[i], _ = hit.Payload["source_id"].(string)
+		if sources[i] == "" {
+			legacy[points[i]] = true
+		}
 	}
-	for _, id := range active {
-		point := id
-		ensureUUID(&point)
-		if old, ok := aliases[point]; ok && old != id {
-			aliases[point] = ""
-		} else if !ok {
-			aliases[point] = id
+	aliases := make(map[uuid.UUID]string, len(legacy))
+	if len(legacy) > 0 {
+		for _, id := range active {
+			point := recallPointUUID(id)
+			if !legacy[point] {
+				continue
+			}
+			if old, ok := aliases[point]; ok && old != id {
+				aliases[point] = ""
+			} else if !ok {
+				aliases[point] = id
+			}
+		}
+	}
+	allowed := make(map[string]bool, len(hits))
+	for i := range hits {
+		id := sources[i]
+		if id == "" {
+			id = aliases[points[i]]
+		}
+		allowed[id] = false
+	}
+	for _, id := range eligible {
+		if _, wanted := allowed[id]; wanted {
+			allowed[id] = true
 		}
 	}
 	out := make([]QdrantSearchResult, 0, len(hits))
 	seen := map[string]bool{}
 	unresolved := 0
-	for _, hit := range hits {
-		point := hit.ID
-		ensureUUID(&point)
-		id, _ := hit.Payload["source_id"].(string)
+	for i, hit := range hits {
+		id := sources[i]
 		if id != "" {
-			check := id
-			ensureUUID(&check)
-			if check != point {
+			if recallPointUUID(id) != points[i] {
 				unresolved++
 				continue
 			}
 		} else {
-			id = aliases[point]
+			id = aliases[points[i]]
 		}
 		if id == "" || !allowed[id] {
 			unresolved++
