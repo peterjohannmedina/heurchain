@@ -137,15 +137,30 @@ func (s *Server) handleVaultFlush(w http.ResponseWriter, r *http.Request) {
 	s.auditAction(r, req.TenantID, actor, "vault.flush_working_memory", "", true, adminAuditDetail(actor))
 
 	ctx := r.Context()
-	promoted, err := consolidateOne(ctx, s.rdb, req.TenantID)
-	if err == nil && ctx.Err() != nil {
-		// A pass ends early when its context ends and reports the partial count
-		// with a nil error, because the background worker treats a per-tenant
-		// timeout as an ordinary partial sweep. A request caller has no such
-		// licence: answering 200 {"flushed": true} for a pass the deadline cut
-		// short tells the caller the working set was flushed when part of it is
-		// still in active memory.
-		err = fmt.Errorf("flush aborted before completion: %w", ctx.Err())
+	sweepCtx := ctx
+	if consolidationCfg.DemoteFraction <= 0 {
+		// Stop before the server's write timeout drops the connection, so the
+		// caller is told the flush is unfinished. A retry continues it. The
+		// ranked selector cannot continue a partial ranking, so it is not cut.
+		budget := 25 * time.Second
+		if s.config != nil && s.config.Server.Timeout > 1 && time.Duration(s.config.Server.Timeout-1)*time.Second < budget {
+			budget = time.Duration(s.config.Server.Timeout-1) * time.Second
+		}
+		var cancel context.CancelFunc
+		sweepCtx, cancel = context.WithTimeout(ctx, budget)
+		defer cancel()
+	}
+	promoted, err := consolidateOne(sweepCtx, s.rdb, req.TenantID, sweepFlush)
+	if errors.Is(err, errSweepIncomplete) {
+		// Never 200: part of the working set has not been evaluated yet.
+		log.Printf("vault flush incomplete tenant=%s promoted=%d: %v", req.TenantID, promoted, err)
+		writeJSONStatus(w, http.StatusServiceUnavailable, map[string]interface{}{
+			"error":      fmt.Sprintf("flush incomplete, %d archived by this request; retry to continue: %v", promoted, err),
+			"flushed":    false,
+			"incomplete": true,
+			"promoted":   promoted,
+		})
+		return
 	}
 	if err != nil {
 		log.Printf("vault flush error tenant=%s: %v", req.TenantID, err)

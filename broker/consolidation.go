@@ -148,9 +148,19 @@ func activation(accessCount int, ageSeconds float64, namespace string) float64 {
 	return math.Log(float64(accessCount) * math.Pow(base, -d))
 }
 
-// consolidateTenant scans all live vector entries for a tenant and promotes
-// any document whose activation A_i falls below the configured
-// promotion threshold into the cold vault.
+// consolidateTenant runs the worker's threshold pass for one tenant.
+func consolidateTenant(ctx context.Context, rdb *redis.Client, tenantID string) (int, error) {
+	return sweepThreshold(ctx, rdb, tenantID, sweepWorker)
+}
+
+// thresholdFields are the stored fields the threshold selector reads: the ones
+// activation needs, the unknown-time marker, and the write revision the move
+// rechecks. The rest of the record, including its embedding, is not fetched.
+var thresholdFields = []string{"created_at", "created_at_state", "access_count", "namespace", "index_revision"}
+
+// sweepThreshold scores a tenant's active records and promotes any whose
+// activation A_i falls below the configured promotion threshold into the cold
+// vault.
 //
 // ACT-R FORGETTING SEMANTICS — this is intentional, not a bug:
 // once a document is vaulted it is REMOVED from the active retrieval
@@ -163,50 +173,69 @@ func activation(accessCount int, ageSeconds float64, namespace string) float64 {
 // recoverable-but-rankable behavior is needed, the vault must be wired
 // into the retrieval pool explicitly as a low-prior pool fused via RRF.
 //
-// Returns count of promoted documents.
-func consolidateTenant(ctx context.Context, rdb *redis.Client, tenantID string) (int, error) {
+// It pages through the tenant's own vec set, as scanActivations does. A
+// keyspace SCAN costs O(every tenant's keys), so in a large database the
+// deadline expired before the scan reached some of this tenant's records, and
+// starting over each time meant it never did.
+//
+// The deadline bounds one call, not the pass. A call that is cut short returns
+// errSweepIncomplete, and the next one in the same scope continues from the
+// last page that was fully handled. A page is repeated rather than skipped
+// when in doubt, which is safe: a moved record has left the set, and a record
+// that stayed is scored again.
+//
+// Returns the number of documents this call promoted. A nil error means the
+// pass handled every record that was active throughout it.
+func sweepThreshold(ctx context.Context, rdb *redis.Client, tenantID string, scope sweepScope) (int, error) {
 	asOf := time.Now()
-	pattern := fmt.Sprintf("tenant:%s:vec:*", tenantID)
-	prefix := fmt.Sprintf("tenant:%s:vec:", tenantID)
-	var cursor uint64
 	promoted := 0
 	const scanCount = int64(100)
 
+	pass, err := resumeSweep(ctx, rdb, tenantID, scope)
+	if err != nil {
+		return 0, sweepIncomplete(err)
+	}
+	// SSCAN may return a member more than once.
+	seen := seenIDs{}
+
 	for {
-		// A cancelled or timed-out context (e.g. the 30s per-tenant deadline
-		// set in runConsolidation) is the sole exit condition for large
-		// tenants — there is no fixed per-cycle document cap. Bail cleanly
-		// between SCAN pages so the deadline actually stops the pass.
 		if err := ctx.Err(); err != nil {
-			return promoted, nil
+			return promoted, sweepIncomplete(err)
 		}
 
-		keys, nextCursor, err := rdb.Scan(ctx, cursor, pattern, scanCount).Result()
+		ids, next, err := rdb.SScan(ctx, vecSetKey(tenantID), pass.Cursor, "", scanCount).Result()
 		if err != nil {
-			return promoted, fmt.Errorf("scan tenant %s: %w", tenantID, err)
+			return promoted, sweepIncomplete(fmt.Errorf("scan tenant %s: %w", tenantID, err))
 		}
 
-		// Pipeline all HGETALLs for this page — one round-trip instead of N.
+		// Pipeline the reads for this page — one round-trip instead of N.
 		pipe := rdb.Pipeline()
-		cmds := make([]*redis.MapStringStringCmd, len(keys))
-		for i, key := range keys {
-			cmds[i] = pipe.HGetAll(ctx, key)
+		cmds := make([]*redis.SliceCmd, len(ids))
+		for i, id := range ids {
+			cmds[i] = pipe.HMGet(ctx, vecKey(tenantID, id), thresholdFields...)
 		}
 		_, _ = pipe.Exec(ctx)
+		for _, cmd := range cmds {
+			// A key of another type is not a record and never will be, so it
+			// must not hold the pass here. Any other error means the page was
+			// not read.
+			if err := cmd.Err(); err != nil && !redis.HasErrorPrefix(err, "WRONGTYPE") {
+				return promoted, sweepIncomplete(fmt.Errorf("read tenant %s: %w", tenantID, err))
+			}
+		}
 
-		for i, key := range keys {
-			if len(key) <= len(prefix) {
+		for i, docID := range ids {
+			if !seen.add(docID) {
 				continue
 			}
-			docID := key[len(prefix):]
-
-			data, err := cmds[i].Result()
-			if err != nil {
-				log.Printf("consolidation: hgetall failed %s: %v", key, err)
+			key := vecKey(tenantID, docID)
+			if err := cmds[i].Err(); err != nil {
+				log.Printf("consolidation: skipped %s: %v", key, err)
 				continue
 			}
-			if len(data) == 0 {
-				continue
+			data := make(map[string]string, len(thresholdFields))
+			for j, field := range thresholdFields {
+				data[field] = asString(cmds[i].Val()[j])
 			}
 
 			if data["created_at_state"] == "unknown" {
@@ -247,10 +276,19 @@ func consolidateTenant(ctx context.Context, rdb *redis.Client, tenantID string) 
 					continue
 				}
 
+				if err := ctx.Err(); err != nil {
+					return promoted, sweepIncomplete(err)
+				}
 				selected := activationFields(data)
 				moved, err := vaultSelectedDoc(ctx, rdb, tenantID, docID, 0, &selected)
 				if err != nil {
 					log.Printf("consolidation: promotion failed %s: %v", key, err)
+					if ctx.Err() != nil {
+						return promoted, sweepIncomplete(ctx.Err())
+					}
+					// Carry on, so one record that cannot be moved does not
+					// hold back the rest. The pass will not report completion.
+					pass.Failed++
 					continue
 				}
 				if !moved {
@@ -262,15 +300,14 @@ func consolidateTenant(ctx context.Context, rdb *redis.Client, tenantID string) 
 			}
 		}
 
-		cursor = nextCursor
-		if cursor == 0 {
-			break
+		if next == 0 {
+			return promoted, finishSweep(ctx, rdb, tenantID, scope, pass)
 		}
-		// Yield between SCAN pages so the worker doesn't monopolise the pool.
+		pass.Cursor = next
+		saveSweep(ctx, rdb, tenantID, scope, pass)
+		// Yield between pages so the worker doesn't monopolise the pool.
 		time.Sleep(50 * time.Millisecond)
 	}
-
-	return promoted, nil
 }
 
 // runConsolidation sweeps every active tenant once.
@@ -302,8 +339,18 @@ func runConsolidation(ctx context.Context, rdb *redis.Client, db *sql.DB) {
 		}
 		tenants = append(tenants, id)
 	}
+	if err := rows.Err(); err != nil {
+		log.Printf("consolidation: tenant list incomplete: %v", err)
+	}
 
-	for _, tenantID := range tenants {
+	for _, tenantID := range tenantsAfterLast(ctx, rdb, tenants) {
+		if err := ctx.Err(); err != nil {
+			log.Printf("consolidation: stopped before tenant %s: %v", tenantID, err)
+			return
+		}
+		if err := rdb.Set(ctx, consolidationLastTenantKey, tenantID, 0).Err(); err != nil {
+			log.Printf("consolidation: save last tenant: %v", err)
+		}
 		// Per-tenant timeout prevents one stuck tenant from blocking the rest.
 		// Ranked mode makes two passes over the corpus, so it gets longer.
 		timeout := 30 * time.Second
@@ -311,9 +358,11 @@ func runConsolidation(ctx context.Context, rdb *redis.Client, db *sql.DB) {
 			timeout = 60 * time.Second
 		}
 		tCtx, cancel := context.WithTimeout(ctx, timeout)
-		n, err := consolidateOne(tCtx, rdb, tenantID)
+		n, err := consolidateOne(tCtx, rdb, tenantID, sweepWorker)
 		cancel()
-		if err != nil {
+		if errors.Is(err, errSweepIncomplete) {
+			log.Printf("consolidation: tenant %s promoted %d documents, work remains: %v", tenantID, n, err)
+		} else if err != nil {
 			log.Printf("consolidation: tenant %s error: %v", tenantID, err)
 		} else if n > 0 {
 			log.Printf("consolidation: tenant %s promoted %d documents", tenantID, n)
@@ -332,12 +381,24 @@ func runConsolidation(ctx context.Context, rdb *redis.Client, db *sql.DB) {
 // considerably more aggressive, policy than the one the operator had
 // configured: it vaulted every document below promotion_threshold, a value
 // which the rank-cut configuration never consults. The two paths now agree, and
-// under an absolute configuration this is still exactly consolidateTenant.
-func consolidateOne(ctx context.Context, rdb *redis.Client, tenantID string) (int, error) {
+// under an absolute configuration this is still the threshold selector.
+//
+// It returns errSweepIncomplete whenever the pass was cut short.
+func consolidateOne(ctx context.Context, rdb *redis.Client, tenantID string, scope sweepScope) (n int, err error) {
 	if consolidationCfg.DemoteFraction > 0 {
-		return consolidateTenantRanked(ctx, rdb, tenantID)
+		n, err = consolidateTenantRanked(ctx, rdb, tenantID)
+		if err == nil && ctx.Err() != nil {
+			// The ranked selector reports a pass its context ended as a
+			// partial count with a nil error.
+			err = sweepIncomplete(ctx.Err())
+		}
+	} else {
+		n, err = sweepThreshold(ctx, rdb, tenantID, scope)
 	}
-	return consolidateTenant(ctx, rdb, tenantID)
+	if errors.Is(err, errSweepIncomplete) {
+		consolidationMetrics.sweepIncomplete.Add(1)
+	}
+	return n, err
 }
 
 // RunConsolidationWorker starts a goroutine that runs consolidateTenant
