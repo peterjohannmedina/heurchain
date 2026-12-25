@@ -1,6 +1,7 @@
 # Go checks for the broker: gofmt, go vet and the unit tests (with the race
-# detector). The tests use an in-memory Redis and SQLite, so no services,
-# secrets or network beyond the Go module download are needed.
+# detector). Most tests use an in-memory Redis and SQLite. The consolidation
+# sweep tests start their own redis-server, installed from the Ubuntu archive.
+# No secrets are needed.
 #
 # broker-image.yml and npm-publish.yml call this workflow and publish only if it
 # passes.
@@ -69,5 +70,44 @@ jobs:
       - name: go vet
         run: go vet ./...
 
+      # Not on the runner image. Without it the sweep tests skip, and go test
+      # does not report a skipped test. Naming the binary makes them fail
+      # instead if it is missing.
+      - name: Install redis-server
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends redis-server
+          redis=$(command -v redis-server)
+          "$redis" --version
+          echo "HEURCHAIN_TEST_REDIS_SERVER=$redis" >> "$GITHUB_ENV"
+
       - name: go test (race detector)
         run: go test -race ./...
+
+      # The step above passes when these tests are skipped, renamed or replayed
+      # from the restored test cache. Run them again by name, uncached. Require a
+      # PASS line for each and no skip: a test whose subtests all skip passes.
+      - name: Sweep tests ran on a real Redis
+        env:
+          TESTS: >-
+            TestSweepReachesSparseTenantWithinBudget
+            TestInterruptedSweepsReachEveryRecord
+            TestInterruptedLiveSweepsArchiveEachRecordOnce
+            TestRedisRestartStartsPassOver
+            TestRedisRestartDuringSweepIsNotCompletion
+            TestPolicyChangeStartsPassOver
+            TestFailedMoveIsNotCompletion
+            TestWrongTypeKeyDoesNotBlockSweep
+            TestSweepLeavesHashOutsideVecSet
+            TestSweepsStayInsideTheirTenant
+            TestRestartedWorkerContinuesWithNextTenant
+            TestFlushReportsIncompleteAndRetryFinishes
+            TestFlushDoesNotRelyOnOldScores
+            TestFlushAnswersBeforeServerTimeout
+        run: |
+          log="$RUNNER_TEMP/sweep-tests.log"
+          go test -race -count=1 -v -run "^(${TESTS// /|})\$" . > "$log" 2>&1 || { cat "$log"; exit 1; }
+          if grep -e '--- SKIP: ' "$log"; then echo "::error::sweep tests skipped"; exit 1; fi
+          for t in $TESTS; do
+            grep "^--- PASS: $t " "$log" || { echo "::error::$t did not run"; exit 1; }
+          done
