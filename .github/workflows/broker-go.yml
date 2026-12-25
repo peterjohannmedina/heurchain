@@ -95,6 +95,7 @@ jobs:
             TestInterruptedLiveSweepsArchiveEachRecordOnce
             TestRedisRestartStartsPassOver
             TestRedisRestartDuringSweepIsNotCompletion
+            TestSweepWithoutInfoIsNotCompletion
             TestPolicyChangeStartsPassOver
             TestFailedMoveIsNotCompletion
             TestWrongTypeKeyDoesNotBlockSweep

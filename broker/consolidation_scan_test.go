@@ -362,6 +362,66 @@ func TestRedisRestartDuringSweepIsNotCompletion(t *testing.T) {
 	}
 }
 
+// Without INFO a restart in the middle of a sweep cannot be seen, so a sweep of
+// more than one page never reports completion, whether or not one happened.
+func TestSweepWithoutInfoIsNotCompletion(t *testing.T) {
+	ctx := context.Background()
+	r := startTestRedis(t)
+	f := newRecallFixture(t)
+	auth, _ := f.s.rdb.Get(ctx, authCacheKey("test-key")).Result()
+	r.rdb.Set(ctx, authCacheKey("test-key"), auth, time.Hour)
+	useConsolidation(t, live)
+	ids := r.seedTenant("t1", 2000)
+	// Warm records stay active, so the set keeps its pages.
+	pipe := r.rdb.Pipeline()
+	for _, id := range ids {
+		pipe.HSet(ctx, vecKey("t1", id), "access_count", "1000000000")
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	allow := func(rules ...any) {
+		args := append([]any{"ACL", "SETUSER", "broker", "reset", "on", ">x", "~*", "&*", "+@all"}, rules...)
+		if err := r.rdb.Do(ctx, args...).Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	allow("-info")
+	f.s.rdb = redis.NewClient(&redis.Options{Addr: r.addr, Username: "broker", Password: "x", DisableIndentity: true, ContextTimeoutEnabled: true})
+	t.Cleanup(func() { f.s.rdb.Close() })
+	h := recordReads(f.s.rdb, "t1")
+	unconfirmed := func(when string) {
+		t.Helper()
+		code, body := flushTenant(f.s, ctx)
+		if msg, _ := body["error"].(string); code != http.StatusServiceUnavailable || body["flushed"] != false ||
+			body["incomplete"] != true || !strings.Contains(msg, "completion cannot be confirmed") {
+			t.Fatalf("%s: flush answered %d %v with %d of %d records read", when, code, body, len(h.reads), len(ids))
+		}
+	}
+
+	h.stopAt, h.stop = 10, func() { r.restart(); allow("-info") }
+	unconfirmed("restart")
+	if len(h.reads) == len(ids) {
+		t.Fatal("the restart hid no record")
+	}
+	h.stop = nil
+	h.reset()
+	unconfirmed("no restart")
+	if len(h.reads) != len(ids) {
+		t.Fatalf("read %d of %d records", len(h.reads), len(ids))
+	}
+
+	// One reply that held the whole set needs no proof.
+	small := r.seedTenant("small", 50)
+	if n, err := consolidateTenant(ctx, f.s.rdb, "small"); n != len(small) || err != nil {
+		t.Fatalf("single page sweep = %d, %v", n, err)
+	}
+	allow()
+	if code, body := flushTenant(f.s, ctx); code != http.StatusOK || body["flushed"] != true {
+		t.Fatalf("with INFO allowed the flush answered %d %v", code, body)
+	}
+}
+
 // Records scored in a dry run were never archived, so arming the sweep must not
 // continue from where the dry run stopped.
 func TestPolicyChangeStartsPassOver(t *testing.T) {
@@ -804,8 +864,12 @@ func TestSweepContinuationWithoutRealRedis(t *testing.T) {
 		}
 		delete(h.fail, 2)
 		h.scans = nil
-		if n, err := consolidateTenant(ctx, rdb, "t1"); n != 2 || err != nil || !slices.Equal(h.scans, []uint64{0, 1, 2, 3}) {
-			t.Fatalf("next sweep = %d, %v over cursors %v", n, err, h.scans)
+		if n, err := consolidateTenant(ctx, rdb, "t1"); n != 2 || !errors.Is(err, errSweepIncomplete) || !slices.Equal(h.scans, []uint64{0, 1, 2, 3}) {
+			t.Fatalf("next sweep = %d, %v over cursors %v; want completion withheld", n, err, h.scans)
+		}
+		h.pages = [][]string{{"a", "b", "c", "d"}}
+		if _, err := consolidateTenant(ctx, rdb, "t1"); err != nil {
+			t.Fatalf("single page sweep: %v", err)
 		}
 	})
 	t.Run("new Redis process", func(t *testing.T) {

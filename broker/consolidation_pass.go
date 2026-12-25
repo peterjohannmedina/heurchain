@@ -15,8 +15,9 @@ import (
 
 // errSweepIncomplete reports a threshold pass that ended with work left: its
 // context ended, Redis stopped answering, or a selected record could not be
-// archived. The count beside it is what this call confirmed as archived: a move
-// Redis made just as the context ended may be missing from it.
+// archived. It also reports a pass whose completion could not be confirmed.
+// The count beside it is what this call confirmed as archived: a move Redis
+// made just as the context ended may be missing from it.
 var errSweepIncomplete = errors.New("consolidation pass incomplete")
 
 func sweepIncomplete(cause error) error {
@@ -100,7 +101,7 @@ func resumeSweep(ctx context.Context, rdb *redis.Client, tenantID string, scope 
 			return fresh, ctx.Err()
 		}
 		// INFO can be denied by an ACL. The pass still runs, from the start.
-		log.Printf("consolidation: Redis run ID unavailable, progress will not be kept for tenant %s: %v", tenantID, err)
+		log.Printf("consolidation: Redis run ID unavailable, progress will not be kept and completion may not be confirmed for tenant %s: %v", tenantID, err)
 		return fresh, nil
 	}
 	fresh.RunID = runID
@@ -140,7 +141,8 @@ func saveSweep(ctx context.Context, rdb *redis.Client, tenantID string, scope sw
 
 // finishSweep ends a pass whose cursor has come back to zero. It returns nil
 // only when that means every active record was handled. Without a run ID it
-// cannot tell whether Redis restarted between two pages.
+// cannot tell whether Redis restarted between two pages, so only a pass of one
+// page counts as finished.
 func finishSweep(ctx context.Context, rdb *redis.Client, tenantID string, scope sweepScope, pass sweepProgress) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
@@ -164,6 +166,9 @@ func finishSweep(ctx context.Context, rdb *redis.Client, tenantID string, scope 
 	}
 	if pass.Failed > 0 {
 		return sweepIncomplete(fmt.Errorf("%d selected records could not be archived", pass.Failed))
+	}
+	if pass.RunID == "" && pass.Cursor != 0 {
+		return sweepIncomplete(errors.New("completion cannot be confirmed because Redis INFO is unavailable"))
 	}
 	return nil
 }

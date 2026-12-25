@@ -306,7 +306,8 @@ A large tenant can need several requests. With the threshold policy, a request t
 out of time returns 503 with `flushed: false` and `incomplete: true`, and the next one continues
 the same pass. The same reply reports a selected memory that could not be archived.
 `promoted` counts what one request confirmed. Memories stored or changed after `pass_started_at` may
-wait for the next pass.
+wait for the next pass. If a retry gets the same error naming Redis INFO, the operator has to allow
+that command.
 
 ### `GET /vault/export`
 

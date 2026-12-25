@@ -166,7 +166,7 @@ func (s *Server) handleVaultFlush(w http.ResponseWriter, r *http.Request) {
 		// That finished a pass an old flush left behind. Run one of our own.
 	}
 	if errors.Is(err, errSweepIncomplete) {
-		// Never 200: part of the working set has not been evaluated yet.
+		// Never 200: part of the working set may not have been evaluated yet.
 		log.Printf("vault flush incomplete tenant=%s promoted=%d: %v", req.TenantID, promoted, err)
 		reply := map[string]interface{}{
 			"error":      fmt.Sprintf("flush incomplete, %d archived by this request; retry the flush: %v", promoted, err),

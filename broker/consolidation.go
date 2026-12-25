@@ -188,8 +188,8 @@ var thresholdFields = []string{"created_at", "created_at_state", "access_count",
 // record is not moved again, and a record that stayed is scored again.
 //
 // A nil error means the pass handled every record that was active from
-// res.started until now. If Redis denies INFO, that does not hold across a
-// Redis restart during the call, which then goes unseen.
+// res.started until now. If Redis denies INFO, a restart during the call goes
+// unseen, so a pass of more than one page then never returns nil.
 func sweepThreshold(ctx context.Context, rdb *redis.Client, tenantID string, scope sweepScope) (res sweepResult, err error) {
 	asOf := time.Now()
 	const scanCount = int64(100)

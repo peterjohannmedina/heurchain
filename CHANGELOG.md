@@ -69,6 +69,11 @@ initial self-hosted broker is `v0.6.1`. npm packages use `npm-v*` tags.
   `flushed: false` and `incomplete: true` when work remains, including a selected memory that
   could not be archived; retry to continue. Both replies carry `pass_started_at`. A memory
   hash that is missing from the tenant's active set is no longer archived.
+- If Redis denies `INFO`, a threshold sweep that needs more than one page is always reported as
+  incomplete, because a Redis restart during it cannot be ruled out. Allow `INFO` for the user the
+  broker connects as.
+- Known gap: `sweep_incomplete` does not count a sweep that ends before it has read its saved
+  progress. That sweep is still logged, and a flush still answers 503, without `pass_started_at`.
 - `GET /admin/index/presence` is a read-only admin diagnostic that reports whether Qdrant
   returned a point under the expected owner for each eligible member of one tenant's active
   set. It observes at most 64 members, refuses ambiguous or changing evidence, and never
