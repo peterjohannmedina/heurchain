@@ -137,9 +137,51 @@ func (s *Server) handleVaultFlush(w http.ResponseWriter, r *http.Request) {
 	s.auditAction(r, req.TenantID, actor, "vault.flush_working_memory", "", true, adminAuditDetail(actor))
 
 	ctx := r.Context()
-	promoted, err := consolidateOne(ctx, s.rdb, req.TenantID)
+	sweepCtx := ctx
+	if consolidationCfg.DemoteFraction <= 0 {
+		// Stop before the server's write timeout (or the MCP call budget) drops
+		// the reply, so the caller is told the flush is unfinished. A retry
+		// continues it. The ranked selector cannot continue, so it is not cut.
+		// A move waiting for the tenant's write lock does not see this limit,
+		// and saving progress may add up to 2 seconds when Redis stalls.
+		budget := 25 * time.Second
+		if s.config != nil && s.config.Server.Timeout > 0 {
+			if limit := time.Duration(s.config.Server.Timeout) * time.Second * 4 / 5; limit < budget {
+				budget = limit
+			}
+		}
+		var cancel context.CancelFunc
+		sweepCtx, cancel = context.WithTimeout(ctx, budget)
+		defer cancel()
+	}
+	promoted := 0
+	var res sweepResult
+	var err error
+	for {
+		res, err = consolidateOne(sweepCtx, s.rdb, req.TenantID, sweepFlush)
+		promoted += res.promoted
+		if err != nil || time.Since(res.started) < flushMaxPassAge {
+			break
+		}
+		// That finished a pass an old flush left behind. Run one of our own.
+	}
+	if errors.Is(err, errSweepIncomplete) {
+		// Never 200: part of the working set may not have been evaluated yet.
+		log.Printf("vault flush incomplete tenant=%s promoted=%d: %v", req.TenantID, promoted, err)
+		reply := map[string]interface{}{
+			"error":      fmt.Sprintf("flush incomplete, %d archived by this request; retry the flush: %v", promoted, err),
+			"flushed":    false,
+			"incomplete": true,
+			"promoted":   promoted,
+		}
+		if !res.started.IsZero() {
+			reply["pass_started_at"] = res.started
+		}
+		writeJSONStatus(w, http.StatusServiceUnavailable, reply)
+		return
+	}
 	if err == nil && ctx.Err() != nil {
-		// A pass ends early when its context ends and reports the partial count
+		// A ranked pass ends early when its context ends and reports the partial count
 		// with a nil error, because the background worker treats a per-tenant
 		// timeout as an ordinary partial sweep. A request caller has no such
 		// licence: answering 200 {"flushed": true} for a pass the deadline cut
@@ -165,8 +207,9 @@ func (s *Server) handleVaultFlush(w http.ResponseWriter, r *http.Request) {
 	}
 
 	respondJSON(w, map[string]interface{}{
-		"flushed":  true,
-		"promoted": promoted,
+		"flushed":         true,
+		"promoted":        promoted,
+		"pass_started_at": res.started,
 	})
 }
 

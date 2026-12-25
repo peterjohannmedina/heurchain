@@ -319,6 +319,8 @@ memory.example.com {
 ## Native Linux service
 
 1. Install Redis 7, Qdrant and an embedder (Ollama or an OpenAI-compatible server) on the host.
+   If you restrict Redis commands, allow `INFO`. Without it the broker cannot rule out a Redis
+   restart during a consolidation sweep, so it cannot confirm that a larger tenant's sweep finished.
 2. Build: `cd broker && CGO_ENABLED=0 go build -trimpath -o heurchain-broker .` (Go 1.23 or newer).
 3. Install the binary to `/usr/local/bin/heurchain-broker`.
 4. Copy `deploy/broker.yaml` to `/etc/heurchain/broker.yaml`. Change `redis.addr` to
