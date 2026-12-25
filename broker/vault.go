@@ -142,8 +142,7 @@ func (s *Server) handleVaultFlush(w http.ResponseWriter, r *http.Request) {
 		// Stop before the server's write timeout (or the MCP call budget) drops
 		// the reply, so the caller is told the flush is unfinished. A retry
 		// continues it. The ranked selector cannot continue, so it is not cut.
-		// A move waiting for the tenant's write lock does not see this limit,
-		// and saving progress may add up to 2 seconds when Redis stalls.
+		// Saving progress may add up to 2 seconds when Redis stalls.
 		budget := 25 * time.Second
 		if s.config != nil && s.config.Server.Timeout > 0 {
 			if limit := time.Duration(s.config.Server.Timeout) * time.Second * 4 / 5; limit < budget {

@@ -439,7 +439,10 @@ func vaultDocWithFloor(ctx context.Context, rdb *redis.Client, tenantID, docID s
 // vaultSelectedDoc is vaultDocWithFloor for a decision made from selected.
 // It reports moved=false, without error, when the record changed since.
 func vaultSelectedDoc(ctx context.Context, rdb *redis.Client, tenantID, docID string, floor int, selected *activationSnapshot) (moved bool, err error) {
-	unlock := lockMemoryTenant(tenantID)
+	unlock, err := lockMemoryTenantContext(ctx, tenantID)
+	if err != nil {
+		return false, err
+	}
 	defer unlock()
 	defer func() {
 		if err != nil {
