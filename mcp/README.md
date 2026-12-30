@@ -4,7 +4,7 @@ Choose **one** deployment. Hosted and self-hosted credentials and stores are sep
 
 ## Hosted service
 
-The [official registry entry for `com.heurchain/heurchain` v0.6.1](https://registry.modelcontextprotocol.io/v0.1/servers/com.heurchain%2Fheurchain/versions/0.6.1) describes a remote **Streamable HTTP** server. [server.json](server.json) mirrors its public server descriptor without registry-generated status metadata. It is not a client config or a command to run.
+The [official registry entry for `com.heurchain/heurchain` v0.6.13](https://registry.modelcontextprotocol.io/v0.1/servers/com.heurchain%2Fheurchain/versions/0.6.13) describes a remote **Streamable HTTP** server. [server.json](server.json) mirrors its public server descriptor without registry-generated status metadata. It is not a client config or a command to run.
 
 In an MCP client that supports remote HTTP and custom headers, configure:
 

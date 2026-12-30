@@ -1,15 +1,22 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "com.heurchain/heurchain",
-  "description": "Persistent memory storage and retrieval for AI agents through the hosted HeurChain MCP service.",
+  "description": "Persistent memory for AI agents: save decisions, search them by keyword or meaning, over MCP.",
   "title": "HeurChain — AI Agent Memory",
-  "version": "0.6.1",
+  "repository": {
+    "url": "https://github.com/peterjohannmedina/heurchain",
+    "source": "github",
+    "id": "1188083146"
+  },
+  "version": "0.6.13",
   "websiteUrl": "https://heurchain.com",
   "icons": [
     {
       "src": "https://heurchain.com/favicon.svg",
       "mimeType": "image/svg+xml",
-      "sizes": ["any"]
+      "sizes": [
+        "any"
+      ]
     }
   ],
   "remotes": [
