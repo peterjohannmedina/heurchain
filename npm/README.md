@@ -26,6 +26,8 @@
 
 On 543 scored LoCoMo development questions, HeurChain used about 4,900–5,000 input tokens per question versus about 117,000 with the full conversation (about 4% as many). Across three readers, scores ranged from 4.8 percentage points below the full-history baseline to 1.9 points above it.
 
+This is a research result: it was measured with a test configuration (p04a) that the released broker does not include.
+
 Method, per-category results and comparisons with Mem0, Zep and others:
 [HeurChain on LoCoMo](https://heurchain.com/research/papers/heurchain-on-locomo/) ·
 [all HeurChain research papers](https://heurchain.com/research)
